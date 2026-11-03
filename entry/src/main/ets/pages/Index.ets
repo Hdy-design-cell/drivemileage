@@ -14,7 +14,6 @@ struct Index {
   @State currentDistance: number = 0;
   // 三态：0=空闲 1=行驶中 2=已暂停
   @State driveStatus: number = 0;
-  @State isAgreedPrivacy: boolean = false;
   @State dayTotal: number = 0;
   @State weekTotal: number = 0;
   @State monthTotal: number = 0;
@@ -23,12 +22,23 @@ struct Index {
   // 定位信息显示
   @State debugLocation: string = '正在获取定位...';
   @State debugCoord: string = '';
+  // 实时速度 km/h
+  @State currentSpeed: number = 0;
+  // 统计汇总
+  @State overallDistance: number = 0;
+  @State overallCount: number = 0;
+  @State overallAvg: number = 0;
   // 重命名编辑状态
   @State editingId: number = -1;
   @State editName: string = '';
 
   private lastLocation: geoLocationManager.Location | null = null;
   private locationCallback: Callback<geoLocationManager.Location> | null = null;
+  private lastLocTime: number = 0;
+  // 是否已拿到可用于计程的定位
+  private hasValidLocation: boolean = false;
+  // 定位超时降级定时器
+  private weakSignalTimer: number = -1;
   private startTime: number = 0;
   // 暂停计时：累计暂停总时长 + 当前暂停开始时刻
   private totalPausedTime: number = 0;
@@ -44,43 +54,12 @@ struct Index {
     DbHelper.init(context).catch((err: Error) => {
       console.error('数据库初始化失败: ' + err.message);
     });
-    this.checkPrivacyAgreed();
-  }
-
-  private async checkPrivacyAgreed() {
-    try {
-      const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'privacy_store');
-      const agreed: boolean = pref.getSync('privacyAgreed', false) as boolean;
-      if (agreed) {
-        this.isAgreedPrivacy = true;
-        this.requestPermission();
-        this.preheatGps();
-        this.loadStatistics();
-        this.loadHistory();
-        this.checkDriveState();
-      }
-    } catch (err) {
-      console.error('读取隐私同意状态失败: ' + JSON.stringify(err));
-    }
-  }
-
-  private agreePrivacy() {
-    this.isAgreedPrivacy = true;
-    this.savePrivacyAgreed();
+    // 隐私政策已通过平台隐私托管服务展示（AGC后台配置），无需自建弹窗
     this.requestPermission();
     this.preheatGps();
     this.loadStatistics();
     this.loadHistory();
-  }
-
-  private async savePrivacyAgreed() {
-    try {
-      const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'privacy_store');
-      pref.putSync('privacyAgreed', true);
-      await pref.flush();
-    } catch (err) {
-      console.error('保存隐私同意状态失败: ' + JSON.stringify(err));
-    }
+    this.checkDriveState();
   }
 
   // ===== 行程存档：防止App被杀后里程丢失 =====
@@ -158,6 +137,18 @@ struct Index {
       this.debugLocation = '正在恢复定位...';
       this.resumeLocationUpdates();
       this.startBackgroundRunning();
+      // 定位超时降级：60秒没拿到有效定位就提示计时模式
+      const self = this;
+      if (this.weakSignalTimer !== -1) {
+        clearTimeout(this.weakSignalTimer);
+        this.weakSignalTimer = -1;
+      }
+      this.weakSignalTimer = setTimeout(() => {
+        if (self.driveStatus === 1 && !self.hasValidLocation) {
+          self.getUIContext().getPromptAction().showToast({ message: '定位信号弱，已进入计时模式，信号恢复后自动计里程' });
+          self.debugLocation = '定位信号弱，计时中，信号恢复后自动计里程';
+        }
+      }, 60000);
     } else if (this.driveStatus === 2) {
       this.debugLocation = '已暂停，点击继续恢复计程';
     }
@@ -172,25 +163,7 @@ struct Index {
       distanceInterval: 0,
       maxAccuracy: 0
     };
-    const self = this;
-    const callback: Callback<geoLocationManager.Location> = (location: geoLocationManager.Location): void => {
-      self.debugLocation = '定位精度 ' + location.accuracy.toFixed(0) + ' 米 · ' + self.formatAccuracy(location.accuracy);
-      self.debugCoord = location.latitude.toFixed(6) + ', ' + location.longitude.toFixed(6);
-      if (location.accuracy > 100) {
-        return;
-      }
-      if (self.lastLocation) {
-        const dist: number = DistanceUtil.calculateDistance(
-          self.lastLocation.latitude, self.lastLocation.longitude,
-          location.latitude, location.longitude
-        );
-        if (dist > 0.001) {
-          self.currentDistance = Math.round((self.currentDistance + dist) * 1000) / 1000;
-          self.saveDriveState();
-        }
-      }
-      self.lastLocation = location;
-    };
+    const callback: Callback<geoLocationManager.Location> = this.buildLocationCallback();
     this.locationCallback = callback;
     try {
       geoLocationManager.on('locationChange', request, callback);
@@ -200,8 +173,46 @@ struct Index {
     }
   }
 
-  private refusePrivacy() {
-    this.getUIContext().getPromptAction().showToast({ message: '需要同意隐私政策后才能使用本应用' });
+  // 公共定位回调：断网/弱信号也能用（GPS冷启动时先做锚点，精度≤200米即计程），并计算实时速度
+  private buildLocationCallback(): Callback<geoLocationManager.Location> {
+    const self = this;
+    const callback: Callback<geoLocationManager.Location> = (location: geoLocationManager.Location): void => {
+      const nowTs: number = Date.now();
+      const acc: number = location.accuracy;
+      self.debugLocation = `定位精度 ${acc.toFixed(0)} 米 · ${self.formatAccuracy(acc)}`;
+      self.debugCoord = `${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}`;
+      // 精度超过200米不参与计程，避免漂移乱跳（断网时GPS冷启动精度会逐步收敛）
+      if (acc > 200) {
+        return;
+      }
+      self.hasValidLocation = true;
+      if (self.lastLocation) {
+        const dist: number = DistanceUtil.calculateDistance(
+          self.lastLocation.latitude,
+          self.lastLocation.longitude,
+          location.latitude,
+          location.longitude
+        );
+        if (dist > 0.001) {
+          self.currentDistance = Math.round((self.currentDistance + dist) * 1000) / 1000;
+          self.saveDriveState();
+        }
+        // 实时速度：距离 / 时间
+        const dtMs: number = nowTs - self.lastLocTime;
+        if (dtMs > 1000 && dtMs < 60000) {
+          const speed: number = dist / (dtMs / 3600000);
+          if (speed >= 0 && speed <= 220) {
+            self.currentSpeed = Math.round(speed * 10) / 10;
+          }
+        }
+      } else {
+        // 第一个有效定位点作为计程锚点
+        self.debugLocation = `已定位（精度${acc.toFixed(0)}米），开始计程`;
+      }
+      self.lastLocation = location;
+      self.lastLocTime = nowTs;
+    };
+    return callback;
   }
 
   private async requestPermission() {
@@ -294,14 +305,17 @@ struct Index {
     }
 
     this.currentDistance = 0;
+    this.currentSpeed = 0;
     this.lastLocation = null;
+    this.lastLocTime = 0;
+    this.hasValidLocation = false;
     this.startTime = Date.now();
     this.totalPausedTime = 0; // 重置暂停累计
     this.segments = [[this.startTime, 0]]; // 第一段开始，结束时间待定
     this.segDistances = [];
     this.segmentStartDistance = 0;
     this.driveStatus = 1; // 行驶中
-    this.debugLocation = '正在获取定位...';
+    this.debugLocation = '行程已开始，正在搜索卫星定位...';
     this.debugCoord = '';
 
     const request: geoLocationManager.LocationRequest = {
@@ -313,35 +327,29 @@ struct Index {
     };
 
     const self = this;
-    const callback: Callback<geoLocationManager.Location> = (location: geoLocationManager.Location): void => {
-      self.debugLocation = `定位精度 ${location.accuracy.toFixed(0)} 米 · ${self.formatAccuracy(location.accuracy)}`;
-      self.debugCoord = `${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}`;
-      if (location.accuracy > 100) {
-        return;
-      }
-      if (self.lastLocation) {
-        const dist: number = DistanceUtil.calculateDistance(
-          self.lastLocation.latitude,
-          self.lastLocation.longitude,
-          location.latitude,
-          location.longitude
-        );
-        if (dist > 0.001) {
-          self.currentDistance = Math.round((self.currentDistance + dist) * 1000) / 1000;
-          self.saveDriveState();
-        }
-      }
-      self.lastLocation = location;
-    };
+    const callback: Callback<geoLocationManager.Location> = this.buildLocationCallback();
     this.locationCallback = callback;
     try {
       geoLocationManager.on('locationChange', request, callback);
     } catch (err) {
       this.driveStatus = 0;
       this.getUIContext().getPromptAction().showToast({ message: '需要位置权限才能记录里程，请在设置中开启' });
+      return;
     }
 
     this.startBackgroundRunning();
+
+    // 定位超时降级：60秒内没拿到有效定位，提示已进入计时模式（断网/室内也能正常使用）
+    if (this.weakSignalTimer !== -1) {
+      clearTimeout(this.weakSignalTimer);
+      this.weakSignalTimer = -1;
+    }
+    this.weakSignalTimer = setTimeout(() => {
+      if (self.driveStatus === 1 && !self.hasValidLocation) {
+        self.getUIContext().getPromptAction().showToast({ message: '定位信号弱，已进入计时模式，信号恢复后自动计里程' });
+        self.debugLocation = '定位信号弱，计时中，信号恢复后自动计里程';
+      }
+    }, 60000);
   }
 
   // 暂停行程：关GPS、计时暂停
@@ -350,6 +358,11 @@ struct Index {
       geoLocationManager.off('locationChange', this.locationCallback);
       this.locationCallback = null;
     }
+    if (this.weakSignalTimer !== -1) {
+      clearTimeout(this.weakSignalTimer);
+      this.weakSignalTimer = -1;
+    }
+    this.currentSpeed = 0;
     this.pauseStartTime = Date.now();
     // 闭合当前行驶段
     if (this.segments.length > 0) {
@@ -372,6 +385,9 @@ struct Index {
     this.segmentStartDistance = this.currentDistance; // 记录新一段的里程起点
     // 清空上一个点，避免暂停前后位置漂移误算里程
     this.lastLocation = null;
+    this.lastLocTime = 0;
+    this.hasValidLocation = false;
+    this.currentSpeed = 0;
     this.debugLocation = '正在恢复定位...';
 
     const request: geoLocationManager.LocationRequest = {
@@ -383,31 +399,24 @@ struct Index {
     };
 
     const self = this;
-    const callback: Callback<geoLocationManager.Location> = (location: geoLocationManager.Location): void => {
-      self.debugLocation = `定位精度 ${location.accuracy.toFixed(0)} 米 · ${self.formatAccuracy(location.accuracy)}`;
-      self.debugCoord = `${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}`;
-      if (location.accuracy > 100) {
-        return;
-      }
-      if (self.lastLocation) {
-        const dist: number = DistanceUtil.calculateDistance(
-          self.lastLocation.latitude,
-          self.lastLocation.longitude,
-          location.latitude,
-          location.longitude
-        );
-        if (dist > 0.001) {
-          self.currentDistance = Math.round((self.currentDistance + dist) * 1000) / 1000;
-          self.saveDriveState();
-        }
-      }
-      self.lastLocation = location;
-    };
+    const callback: Callback<geoLocationManager.Location> = this.buildLocationCallback();
     this.locationCallback = callback;
     geoLocationManager.on('locationChange', request, callback);
     this.driveStatus = 1; // 恢复行驶中
     this.getUIContext().getPromptAction().showToast({ message: '继续计程' });
     this.saveDriveState();
+
+    // 恢复后同样做定位超时降级
+    if (this.weakSignalTimer !== -1) {
+      clearTimeout(this.weakSignalTimer);
+      this.weakSignalTimer = -1;
+    }
+    this.weakSignalTimer = setTimeout(() => {
+      if (self.driveStatus === 1 && !self.hasValidLocation) {
+        self.getUIContext().getPromptAction().showToast({ message: '定位信号弱，已进入计时模式，信号恢复后自动计里程' });
+        self.debugLocation = '定位信号弱，计时中，信号恢复后自动计里程';
+      }
+    }, 60000);
   }
 
   // 结束行程并保存
@@ -425,11 +434,18 @@ struct Index {
       geoLocationManager.off('locationChange', this.locationCallback);
       this.locationCallback = null;
     }
+    if (this.weakSignalTimer !== -1) {
+      clearTimeout(this.weakSignalTimer);
+      this.weakSignalTimer = -1;
+    }
+    this.currentSpeed = 0;
     this.driveStatus = 0;
     this.stopBackgroundRunning();
     const endTime: number = Date.now();
+    const drivingMs: number = endTime - this.startTime - this.totalPausedTime;
 
-    if (this.currentDistance > 0.01) {
+    // 只要有实际行驶时长（哪怕GPS信号弱里程为0）也保存记录，保证断网/弱信号场景可用
+    if (this.currentDistance > 0.01 || drivingMs > 30000) {
       const date: Date = new Date();
       const dateStr: string = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
       const record: DriveRecord = {
@@ -437,7 +453,7 @@ struct Index {
         endTime: endTime,
         distance: this.currentDistance,
         date: dateStr,
-        drivingDuration: endTime - this.startTime - this.totalPausedTime,
+        drivingDuration: drivingMs,
         segments: JSON.stringify(this.segments),
         segDistances: JSON.stringify(this.segDistances)
       };
@@ -470,6 +486,14 @@ struct Index {
 
   private async loadHistory() {
     this.recordList = await DbHelper.getAllRecords();
+    // 汇总统计：总里程、总次数、平均单次里程
+    let totalDist: number = 0;
+    this.overallCount = this.recordList.length;
+    for (const item of this.recordList) {
+      totalDist += item.distance;
+    }
+    this.overallDistance = Math.round(totalDist * 100) / 100;
+    this.overallAvg = this.overallCount > 0 ? Math.round((totalDist / this.overallCount) * 100) / 100 : 0;
   }
 
   private formatTime(timestamp: number): string {
@@ -558,169 +582,57 @@ struct Index {
     });
   }
 
-  build() {
-    Stack() {
-      if (!this.isAgreedPrivacy) {
-        this.privacyPage()
-      } else {
-        Column() {
-          Stack() {
-            if (this.currentTab === 0) {
-              this.homePage()
-            } else if (this.currentTab === 1) {
-              this.statisticsPage()
-            } else {
-              this.historyPage()
-            }
-          }
-          .layoutWeight(1)
-
-          Row() {
-            this.tabItem('首页', 0)
-            this.tabItem('统计', 1)
-            this.tabItem('历史', 2)
-          }
-          .width('100%')
-          .height(56)
-          .backgroundColor('#FFFFFF')
-          .border({ width: { top: 1 }, color: '#EEEEEE' })
-        }
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#F5F7FA')
-      }
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#F5F7FA')
+  // 行程详情弹窗：平均速度、估算油耗等
+  private showDetail(item: DriveRecord) {
+    const durationMs: number = item.drivingDuration && item.drivingDuration > 0 ? item.drivingDuration : item.endTime - item.startTime;
+    const hours: number = durationMs / 3600000;
+    const avgSpeed: number = hours > 0 ? Math.round((item.distance / hours) * 10) / 10 : 0;
+    // 按百公里8升估算油耗
+    const fuel: number = Math.round(item.distance * 8 * 100) / 100;
+    const segCount: number = this.parseSegments(item).length > 0 ? this.parseSegments(item).length : 1;
+    this.getUIContext().getPromptAction().showDialog({
+      title: '行程详情',
+      message: `日期：${item.date}\n` +
+        `里程：${item.distance.toFixed(2)} 公里\n` +
+        `用时：${this.formatMs(durationMs)}\n` +
+        `平均速度：${avgSpeed.toFixed(1)} km/h\n` +
+        `行驶段数：${segCount} 段\n` +
+        `估算油耗：约 ${fuel.toFixed(2)} 升（按 8L/100km）`,
+      buttons: [{ text: '知道了', color: '#007DFF' }]
+    });
   }
 
-  @Builder
-  privacyPage() {
-    Column() {
+  build() {
+    Stack() {
       Column() {
-        Text('隐私政策')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#007DFF')
-          .margin({ top: 24, bottom: 12 })
-
-        Scroll() {
-          Column() {
-            Text('本应用（姜小白里程计，开发者：侯典宇）非常重视您的个人信息保护。在使用本应用前，请您仔细阅读以下内容：')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 10 })
-
-            Text('一、信息收集与使用')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#333333')
-              .margin({ top: 4, bottom: 6 })
-
-            Text('1. 位置信息：当您点击"开始行程"时，本应用会通过GPS定位获取您的位置信息，用于计算并记录您的行车里程。位置信息仅在行程记录功能中使用。')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('2. 除位置信息外，本应用不收集您的姓名、电话、通讯录、相册等其他任何个人信息。')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('二、信息存储与共享')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#333333')
-              .margin({ top: 4, bottom: 6 })
-
-            Text('1. 您的行车记录数据仅保存在本机数据库中，不会上传至任何服务器，也不会与任何第三方共享。')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('2. 卸载应用后，本机保存的数据将被清除。')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('三、权限说明')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#333333')
-              .margin({ top: 4, bottom: 6 })
-
-            Text('本应用申请定位权限（含后台使用），用于计算行车里程。您可以随时在系统设置中关闭该权限，关闭后行程记录功能将无法使用，但不影响其他功能。')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('四、您的权利')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#333333')
-              .margin({ top: 4, bottom: 6 })
-
-            Text('您可以随时卸载本应用以停止使用；卸载后本机保存的全部记录将被清除。如对隐私政策有任何疑问，请联系开发者：2774671053@qq.com')
-              .fontSize(14)
-              .fontColor('#333333')
-              .lineHeight(22)
-              .margin({ bottom: 8 })
-
-            Text('本政策自2026年10月3日起生效。')
-              .fontSize(13)
-              .fontColor('#999999')
-              .margin({ top: 4, bottom: 10 })
+        Stack() {
+          if (this.currentTab === 0) {
+            this.homePage()
+          } else if (this.currentTab === 1) {
+            this.statisticsPage()
+          } else {
+            this.historyPage()
           }
-          .width('100%')
-          .padding({ left: 16, right: 16 })
         }
-        .width('100%')
-        .height(360)
-        .scrollBar(BarState.Off)
+        .layoutWeight(1)
 
         Row() {
-          Button('暂不使用')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(16)
-            .fontColor('#999999')
-            .backgroundColor('#F0F0F0')
-            .borderRadius(22)
-            .onClick(() => {
-              this.refusePrivacy();
-            })
-
-          Button('同意并继续')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#007DFF')
-            .borderRadius(22)
-            .onClick(() => {
-              this.agreePrivacy();
-            })
+          this.tabItem('首页', 0)
+          this.tabItem('统计', 1)
+          this.tabItem('历史', 2)
         }
         .width('100%')
-        .margin({ top: 16, bottom: 24 })
-        .padding({ left: 16, right: 16 })
-        .alignItems(VerticalAlign.Center)
+        .height(56)
+        .backgroundColor('#FFFFFF')
+        .border({ width: { top: 1 }, color: '#EEEEEE' })
       }
-      .width('88%')
-      .backgroundColor('#FFFFFF')
-      .borderRadius(16)
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#F5F7FA')
     }
     .width('100%')
     .height('100%')
     .backgroundColor('#F5F7FA')
-    .justifyContent(FlexAlign.Center)
   }
 
   @Builder
@@ -738,6 +650,7 @@ struct Index {
       this.currentTab = index;
       if (index === 1) {
         this.loadStatistics();
+        this.loadHistory();
       } else if (index === 2) {
         this.loadHistory();
       }
@@ -772,7 +685,28 @@ struct Index {
       Text(this.debugCoord)
         .fontSize(11)
         .fontColor('#BBBBBB')
-        .margin({ bottom: 60 })
+        .margin({ bottom: 8 })
+
+      // 实时速度：行程中显示，空闲时占位保持布局稳定
+      if (this.driveStatus !== 0) {
+        Row() {
+          Text('实时速度')
+            .fontSize(13)
+            .fontColor('#999999')
+          Text(this.currentSpeed.toFixed(1))
+            .fontSize(32)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.currentSpeed > 0 ? '#FA8C16' : '#999999')
+            .margin({ left: 8 })
+          Text('km/h')
+            .fontSize(13)
+            .fontColor('#999999')
+            .margin({ left: 4 })
+        }
+        .margin({ bottom: 36 })
+      } else {
+        Blank().height(72)
+      }
 
       // 大圆按钮：根据三态变色变字
       Button(this.driveStatus === 0 ? '开始行程' : (this.driveStatus === 1 ? '暂停' : '继续'))
@@ -835,7 +769,16 @@ struct Index {
         .fontSize(28)
         .fontWeight(FontWeight.Bold)
         .fontColor('#007DFF')
-        .margin({ top: 60, bottom: 40 })
+        .margin({ top: 60, bottom: 24 })
+
+      // 总览汇总卡片
+      Row() {
+        this.overviewCard('总里程', this.overallDistance, 2)
+        this.overviewCard('总次数', this.overallCount, 0)
+        this.overviewCard('平均每次', this.overallAvg, 2)
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, bottom: 8 })
 
       Grid() {
         GridItem() {
@@ -853,7 +796,7 @@ struct Index {
       }
       .columnsTemplate('1fr 1fr')
       .rowsTemplate('1fr 1fr')
-      .height(400)
+      .layoutWeight(1)
       .padding(20)
       .columnsGap(16)
       .rowsGap(16)
@@ -861,6 +804,24 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+  }
+
+  @Builder
+  overviewCard(title: string, value: number, decimals: number) {
+    Column() {
+      Text(title).fontSize(13).fontColor('#666666')
+      Text(value.toFixed(decimals)).fontSize(22).fontWeight(FontWeight.Bold).fontColor('#007DFF').margin({ top: 6 })
+      Text(title === '总次数' ? '次' : (title === '平均每次' ? '公里/次' : '公里'))
+        .fontSize(11)
+        .fontColor('#999999')
+        .margin({ top: 2 })
+    }
+    .layoutWeight(1)
+    .height(104)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(12)
+    .justifyContent(FlexAlign.Center)
+    .margin({ left: 6, right: 6 })
   }
 
   @Builder
@@ -974,6 +935,15 @@ struct Index {
                       .fontWeight(FontWeight.Bold)
                       .fontColor('#007DFF')
                     Row() {
+                      Text('详情')
+                        .fontSize(12)
+                        .fontColor('#007DFF')
+                        .onClick(() => {
+                          this.showDetail(item);
+                        })
+                      Text('  |  ')
+                        .fontSize(12)
+                        .fontColor('#DDDDDD')
                       Text('重命名')
                         .fontSize(12)
                         .fontColor('#007DFF')
