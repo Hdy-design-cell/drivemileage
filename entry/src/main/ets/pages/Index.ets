@@ -747,6 +747,12 @@ struct Index {
 
       Blank()
 
+      // 单机应用声明：本应用不依赖网络，定位与数据存储均在本机完成
+      Text('单机应用 · 无需联网，定位与里程数据均在本机完成')
+        .fontSize(11)
+        .fontColor('#999999')
+        .margin({ bottom: 6 })
+
       // 备案号（工信部要求挂在显著位置）
       Text('鲁ICP备2026065895号-1A')
         .fontSize(11)
