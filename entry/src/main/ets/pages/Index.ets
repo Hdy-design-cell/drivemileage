@@ -30,6 +30,12 @@ interface ExportPayload {
   records: ExportRecord[];
 }
 
+interface OnboardingStep {
+  title: string;
+  desc: string;
+  tab: number;
+}
+
 @Entry
 @Component
 struct Index {
@@ -60,8 +66,19 @@ struct Index {
   @State pendingRecord: DriveRecord | null = null;
   // 历史条目正在编辑的标签 id，-1 表示无
   @State editingLabelId: number = -1;
+  // 说明书与新手教程覆盖层状态
+  @State showManual: boolean = false;
+  @State showOnboarding: boolean = false;
+  @State onStep: number = 0;
   // 标签选项（固定四种，覆盖通勤/健身/自驾/其他场景）
   private readonly labelList: string[] = ['通勤', '健身', '自驾', '其他'];
+
+  // 新手教程分步内容
+  private readonly onboardingSteps: OnboardingStep[] = [
+    { title: '开始行程', desc: '点中间大圆按钮开始记录里程；行程中可暂停、继续，结束后选一个行程类型保存。', tab: 0 },
+    { title: '里程统计', desc: '这里汇总总里程、次数和平均每次里程，也能查看今日、本周、本月、本年以及各分类的累计。', tab: 1 },
+    { title: '历史与备份', desc: '每条行程都能查看、重命名、分类或删除。需要换机或重装时，先导出 CSV 和 JSON 备份，再在新设备导入恢复，重复记录会自动跳过。', tab: 2 }
+  ];
 
   private lastLocation: geoLocationManager.Location | null = null;
   private locationCallback: Callback<geoLocationManager.Location> | null = null;
@@ -93,6 +110,7 @@ struct Index {
     this.requestPermission();
     this.preheatGps();
     this.checkDriveState();
+    this.checkOnboarding();
   }
 
   // ===== 行程存档：防止App被杀后里程丢失 =====
@@ -868,15 +886,56 @@ struct Index {
     }
   }
 
-  // 导入 / 导出功能说明
-  private showImportExportHelp() {
-    this.getUIContext().getPromptAction().showDialog({
-      title: '导入 / 导出说明',
-      message: '导出：把全部行程保存为 CSV 表格和 JSON 备份文件，可分享发送或保存到手机。\n\n导入：选择之前导出的 JSON 备份即可恢复行程，已存在的记录会自动跳过，不会重复导入。\n\n用途：更换手机或重装应用时，用备份把数据迁移过来。',
-      buttons: [
-        { text: '知道了', color: '#007DFF' }
-      ]
-    });
+  // ===== 说明书 =====
+  private openManual() {
+    this.showManual = true;
+  }
+
+  private closeManual() {
+    this.showManual = false;
+  }
+
+  // ===== 新手教程 =====
+  private async checkOnboarding() {
+    try {
+      const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'guide_store');
+      const done: boolean = pref.getSync('onboarded', false) as boolean;
+      if (!done) {
+        this.startOnboarding();
+      }
+    } catch (e) {
+      this.startOnboarding();
+    }
+  }
+
+  private startOnboarding() {
+    this.onStep = 0;
+    this.currentTab = this.onboardingSteps[0].tab;
+    this.showOnboarding = true;
+  }
+
+  private nextOnboarding() {
+    if (this.onStep >= this.onboardingSteps.length - 1) {
+      this.finishOnboarding();
+      return;
+    }
+    this.onStep++;
+    this.currentTab = this.onboardingSteps[this.onStep].tab;
+  }
+
+  private async finishOnboarding() {
+    try {
+      const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'guide_store');
+      pref.putSync('onboarded', true);
+      await pref.flush();
+    } catch (e) {
+      console.error('教程标记保存失败: ' + JSON.stringify(e));
+    }
+    this.showOnboarding = false;
+  }
+
+  private skipOnboarding() {
+    this.finishOnboarding();
   }
 
   build() {
@@ -906,10 +965,155 @@ struct Index {
       .width('100%')
       .height('100%')
       .backgroundColor('#F5F7FA')
+
+      if (this.showManual) {
+        this.manualOverlay()
+      }
+      if (this.showOnboarding) {
+        this.onboardingOverlay()
+      }
     }
     .width('100%')
     .height('100%')
     .backgroundColor('#F5F7FA')
+  }
+
+  @Builder
+  manualSection(title: string, body: string) {
+    Column() {
+      Text(title)
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#007DFF')
+        .margin({ bottom: 6 })
+      Text(body)
+        .fontSize(14)
+        .fontColor('#333333')
+        .lineHeight(22)
+    }
+    .width('100%')
+    .padding(14)
+    .backgroundColor('#F7F8FA')
+    .borderRadius(12)
+    .margin({ bottom: 12 })
+  }
+
+  @Builder
+  manualOverlay() {
+    Stack() {
+      Column() {
+        Row() {
+          Text('使用说明')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#1A1A1A')
+          Blank()
+          Text('关闭')
+            .fontSize(15)
+            .fontColor('#007DFF')
+            .onClick(() => {
+              this.closeManual();
+            })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 20, bottom: 12 })
+
+        Scroll() {
+          Column() {
+            this.manualSection('① 开始记录', '点首页中间的大圆按钮「开始行程」，App 通过手机定位累计行驶里程，页面上方实时显示当前里程和速度。')
+            this.manualSection('② 暂停 / 继续', '行驶中按钮变为「暂停」，临时停下时点一下；需要继续时点「继续」，里程接着累计。')
+            this.manualSection('③ 结束并分类', '点「结束行程」后，选一个类型（通勤 / 健身 / 自驾 / 其他），本次行程才会保存到历史。')
+            this.manualSection('④ 里程统计', '统计页汇总总里程、总次数、平均每次里程，并按今日、本周、本月、本年和各分类分别累计。')
+            this.manualSection('⑤ 历史管理', '历史页可查看每条行程详情、重命名、修改分类或删除；顶部标签可按类型筛选。')
+            this.manualSection('⑥ 备份与迁移', '导出会生成 CSV 表格（方便电脑查看）和 JSON 备份文件；换机或重装时，导入 JSON 即可恢复，重复记录自动跳过。CSV 仅用于查看，不能用来导入。')
+            this.manualSection('⑦ 隐私说明', '本应用为单机应用，无需联网，定位和行程数据都保存在本机，不上传服务器。')
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, bottom: 90 })
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .scrollBar(BarState.Off)
+
+        Button('重新查看新手教程')
+          .width('90%')
+          .height(44)
+          .fontSize(15)
+          .fontColor('#007DFF')
+          .backgroundColor('#E8F1FF')
+          .borderRadius(22)
+          .margin({ bottom: 20 })
+          .onClick(() => {
+            this.closeManual();
+            this.startOnboarding();
+          })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#FFFFFF')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('rgba(0,0,0,0.45)')
+  }
+
+  @Builder
+  onboardingOverlay() {
+    Column() {
+      Blank().layoutWeight(1)
+      Column() {
+        Row() {
+          Text(this.onboardingSteps[this.onStep].title)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#1A1A1A')
+          Blank()
+          Text('跳过教程')
+            .fontSize(14)
+            .fontColor('#999999')
+            .onClick(() => {
+              this.skipOnboarding();
+            })
+        }
+        .width('100%')
+        .margin({ bottom: 10 })
+
+        Text(this.onboardingSteps[this.onStep].desc)
+          .fontSize(14)
+          .fontColor('#333333')
+          .lineHeight(22)
+          .margin({ bottom: 16 })
+
+        Row() {
+          Text(`${this.onStep + 1} / ${this.onboardingSteps.length}`)
+            .fontSize(13)
+            .fontColor('#999999')
+          Blank()
+          Button(this.onStep === this.onboardingSteps.length - 1 ? '完成' : '下一步')
+            .width(110)
+            .height(40)
+            .fontSize(15)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#007DFF')
+            .borderRadius(20)
+            .onClick(() => {
+              this.nextOnboarding();
+            })
+        }
+        .width('100%')
+      }
+      .width('90%')
+      .padding(20)
+      .backgroundColor('#FFFFFF')
+      .borderRadius(16)
+      .margin({ bottom: 30 })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('rgba(0,0,0,0.45)')
+    .onClick(() => {
+      this.nextOnboarding();
+    })
   }
 
   @Builder
@@ -938,11 +1142,28 @@ struct Index {
   @Builder
   homePage() {
     Column() {
-      Text('姜小白里程计')
-        .fontSize(28)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#007DFF')
-        .margin({ top: 60, bottom: 40 })
+      Row() {
+        Text('姜小白里程计')
+          .fontSize(28)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#007DFF')
+        Blank()
+        Text('?')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#007DFF')
+          .width(30)
+          .height(30)
+          .textAlign(TextAlign.Center)
+          .backgroundColor('#F0F0F0')
+          .borderRadius(15)
+          .onClick(() => {
+            this.openManual();
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20 })
+      .margin({ top: 60, bottom: 40 })
 
       Text(this.currentDistance.toFixed(2))
         .fontSize(80)
@@ -1223,7 +1444,7 @@ struct Index {
             .borderRadius(14)
             .margin({ left: 8 })
             .onClick(() => {
-              this.showImportExportHelp();
+              this.openManual();
             })
         }
       }
