@@ -1,4 +1,4 @@
-﻿import { geoLocationManager } from '@kit.LocationKit';
+import { geoLocationManager } from '@kit.LocationKit';
 import { DistanceUtil } from '../utils/DistanceUtil';
 import { DbHelper, DriveRecord } from '../common/DbHelper';
 import { common, abilityAccessCtrl, wantAgent, WantAgent } from '@kit.AbilityKit';
@@ -6,6 +6,29 @@ import { preferences } from '@kit.ArkData';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { promptAction } from '@kit.ArkUI';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { systemShare } from '@kit.ShareKit';
+import { util } from '@kit.ArkTS';
+
+interface ExportRecord {
+  startTime: number;
+  endTime: number;
+  distance: number;
+  date: string;
+  name: string;
+  drivingDuration: number;
+  segments: string;
+  segDistances: string;
+  label: string;
+}
+
+interface ExportPayload {
+  app: string;
+  version: string;
+  exportedAt: string;
+  count: number;
+  records: ExportRecord[];
+}
 
 @Entry
 @Component
@@ -31,6 +54,14 @@ struct Index {
   // 重命名编辑状态
   @State editingId: number = -1;
   @State editName: string = '';
+  // 历史页筛选标签
+  @State filterLabel: string = '全部';
+  // 结束行程后待分类的临时记录，选完标签再落库
+  @State pendingRecord: DriveRecord | null = null;
+  // 历史条目正在编辑的标签 id，-1 表示无
+  @State editingLabelId: number = -1;
+  // 标签选项（固定四种，覆盖通勤/健身/自驾/其他场景）
+  private readonly labelList: string[] = ['通勤', '健身', '自驾', '其他'];
 
   private lastLocation: geoLocationManager.Location | null = null;
   private locationCallback: Callback<geoLocationManager.Location> | null = null;
@@ -51,14 +82,16 @@ struct Index {
 
   aboutToAppear() {
     const context = getContext(this) as common.UIAbilityContext;
-    DbHelper.init(context).catch((err: Error) => {
+    // 先等数据库初始化完成，再查询统计与历史，避免冷启动时序竞争导致汇总归零
+    DbHelper.init(context).then(() => {
+      this.loadStatistics();
+      this.loadHistory();
+    }).catch((err: Error) => {
       console.error('数据库初始化失败: ' + err.message);
     });
     // 隐私政策已通过平台隐私托管服务展示（AGC后台配置），无需自建弹窗
     this.requestPermission();
     this.preheatGps();
-    this.loadStatistics();
-    this.loadHistory();
     this.checkDriveState();
   }
 
@@ -444,7 +477,8 @@ struct Index {
     const endTime: number = Date.now();
     const drivingMs: number = endTime - this.startTime - this.totalPausedTime;
 
-    // 只要有实际行驶时长（哪怕GPS信号弱里程为0）也保存记录，保证断网/弱信号场景可用
+    // 只要有实际行驶时长（哪怕GPS信号弱里程为0）也保存记录，保证断网/弱信号场景可用。
+    // 先以默认“其他”落库，避免未选类型就杀应用导致记录丢失；后续选标签只做更新。
     if (this.currentDistance > 0.01 || drivingMs > 30000) {
       const date: Date = new Date();
       const dateStr: string = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -455,14 +489,36 @@ struct Index {
         date: dateStr,
         drivingDuration: drivingMs,
         segments: JSON.stringify(this.segments),
-        segDistances: JSON.stringify(this.segDistances)
+        segDistances: JSON.stringify(this.segDistances),
+        label: '其他'
       };
-      await DbHelper.addRecord(record);
-      this.loadStatistics();
-      this.loadHistory();
+      const rowId: number = await DbHelper.addRecord(record);
+      record.id = rowId;
+      this.pendingRecord = record;
     }
     this.clearDriveState();
-    this.getUIContext().getPromptAction().showToast({ message: '行程已结束' });
+    this.getUIContext().getPromptAction().showToast({ message: this.pendingRecord ? '行程已结束，请选择类型' : '行程已结束' });
+  }
+
+  // 给待分类记录选定标签并更新落库
+  private async commitPendingLabel(label: string) {
+    if (!this.pendingRecord || this.pendingRecord.id == null) {
+      return;
+    }
+    await DbHelper.updateRecordLabel(this.pendingRecord.id, label);
+    this.pendingRecord = null;
+    this.loadStatistics();
+    this.loadHistory();
+    this.getUIContext().getPromptAction().showToast({ message: `已记为${label}` });
+  }
+
+  // 修改历史记录的标签
+  private async confirmLabel(id: number, label: string) {
+    await DbHelper.updateRecordLabel(id, label);
+    this.editingLabelId = -1;
+    this.recordList = await DbHelper.getAllRecords();
+    this.loadStatistics();
+    this.getUIContext().getPromptAction().showToast({ message: '已更新类型' });
   }
 
   private async loadStatistics() {
@@ -494,6 +550,23 @@ struct Index {
     }
     this.overallDistance = Math.round(totalDist * 100) / 100;
     this.overallAvg = this.overallCount > 0 ? Math.round((totalDist / this.overallCount) * 100) / 100 : 0;
+  }
+
+  // 按标签统计总里程（用于统计页标签汇总卡片）
+  private labelTotal(label: string): number {
+    let total: number = 0;
+    for (const item of this.recordList) {
+      if ((item.label || '其他') === label) {
+        total += item.distance;
+      }
+    }
+    return Math.round(total * 100) / 100;
+  }
+
+  // 当前筛选条件下的记录列表
+  private filteredRecords(): DriveRecord[] {
+    return this.recordList.filter((item: DriveRecord) =>
+      this.filterLabel === '全部' || (item.label || '其他') === this.filterLabel);
   }
 
   private formatTime(timestamp: number): string {
@@ -602,6 +675,210 @@ struct Index {
     });
   }
 
+  // CSV 字段转义：含逗号、引号、换行时用双引号包裹并转义内部引号
+  private csvEscape(value: string): string {
+    if (/[",\r\n]/.test(value)) {
+      return '"' + value.replace(/"/g, '""') + '"';
+    }
+    return value;
+  }
+
+  // 同步写文本文件到应用沙箱
+  private writeTextFileSync(path: string, text: string): void {
+    const file = fileIo.openSync(path,
+      fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(file.fd, text, { encoding: 'utf-8' });
+    } finally {
+      fileIo.closeSync(file);
+    }
+  }
+
+  // 导出全部行程：生成 CSV 和 JSON，拉起系统分享
+  private async exportRecords(): Promise<void> {
+    if (this.recordList.length === 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '暂无行程可导出' });
+      return;
+    }
+    try {
+    const context = getContext(this) as common.UIAbilityContext;
+    const now: Date = new Date();
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const stamp: string = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+    const dir: string = `${context.filesDir}/export`;
+    try {
+      fileIo.mkdirSync(dir, true);
+    } catch (mkdirErr) {
+      // 目录已存在时忽略 File exists 错误
+    }
+
+    // 组装 CSV（带 BOM，Excel 打开中文不乱码）
+    const header: string[] = ['日期', '开始时间', '结束时间', '里程(公里)', '用时', '类型', '备注', '分段时间', '分段里程'];
+    const csvLines: string[] = [header.join(',')];
+    for (const item of this.recordList) {
+      const segs: number[][] = this.parseSegments(item);
+      const segTimes: string = segs.map((s: number[]) => `${this.formatTime(s[0])}-${this.formatTime(s[1])}`).join(' | ');
+      const segDists: string = this.parseSegDistances(item).map((d: number) => d.toFixed(2)).join(' | ');
+      const row: string[] = [
+        item.date,
+        this.formatTime(item.startTime),
+        this.formatTime(item.endTime),
+        item.distance.toFixed(2),
+        this.formatDuration(item),
+        item.label || '其他',
+        item.name || '',
+        segTimes,
+        segDists
+      ];
+      csvLines.push(row.map((v: string) => this.csvEscape(v)).join(','));
+    }
+    const csvText: string = '\uFEFF' + csvLines.join('\r\n');
+
+    // 组装 JSON 备份（保留全部分段明细字段）
+    const jsonRecords: ExportRecord[] = this.recordList.map((item: DriveRecord): ExportRecord => {
+      return {
+        startTime: item.startTime,
+        endTime: item.endTime,
+        distance: item.distance,
+        date: item.date,
+        name: item.name ?? '',
+        drivingDuration: item.drivingDuration ?? 0,
+        segments: item.segments ?? '',
+        segDistances: item.segDistances ?? '',
+        label: item.label ?? '其他'
+      };
+    });
+    const jsonPayload: ExportPayload = {
+      app: '姜小白里程计',
+      version: '1.1.1',
+      exportedAt: now.toISOString(),
+      count: this.recordList.length,
+      records: jsonRecords
+    };
+    const jsonText: string = JSON.stringify(jsonPayload, null, 2);
+
+    const csvPath: string = `${dir}/mileage_record_${stamp}.csv`;
+    const jsonPath: string = `${dir}/mileage_record_${stamp}.json`;
+    this.writeTextFileSync(csvPath, csvText);
+    this.writeTextFileSync(jsonPath, jsonText);
+
+    const csvUri: string = fileUri.getUriFromPath(csvPath);
+    const jsonUri: string = fileUri.getUriFromPath(jsonPath);
+
+    const shareData: systemShare.SharedData = new systemShare.SharedData({
+      utd: 'general.comma-separated-values-text',
+      uri: csvUri,
+      title: `里程记录_${stamp}.csv`
+    });
+    shareData.addRecord({
+      utd: 'general.object',
+      uri: jsonUri,
+      title: `里程记录_${stamp}.json`
+    });
+
+    const controller: systemShare.ShareController = new systemShare.ShareController(shareData);
+    try {
+      await controller.show(context, {
+        selectionMode: systemShare.SelectionMode.BATCH,
+        previewMode: systemShare.SharePreviewMode.DEFAULT
+      });
+    } catch (batchErr) {
+      // 批量分享被设备拒绝时，降级为单选模式重试
+      await controller.show(context, {
+        selectionMode: systemShare.SelectionMode.SINGLE,
+        previewMode: systemShare.SharePreviewMode.DEFAULT
+      });
+    }
+    } catch (err) {
+      console.error('导出失败: ' + JSON.stringify(err));
+      this.getUIContext().getPromptAction().showToast({ message: '导出失败，请重试' });
+    }
+  }
+
+  // 时间戳转 yyyy-MM-dd
+  private tsToDate(ts: number): string {
+    const d: Date = new Date(ts);
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  // 从 JSON 备份导入行程（换机迁移/恢复），按开始+结束+里程去重
+  private async importRecords(): Promise<void> {
+    const context = getContext(this) as common.UIAbilityContext;
+    try {
+      const documentPicker = new picker.DocumentViewPicker(context);
+      const uris: string[] = await documentPicker.select({
+        fileSuffixFilters: ['JSON 备份|.json'],
+        maxSelectNumber: 1
+      });
+      if (uris.length === 0) {
+        return;
+      }
+      const fdFile = fileIo.openSync(uris[0], fileIo.OpenMode.READ_ONLY);
+      let content: string = '';
+      try {
+        const stat = fileIo.statSync(uris[0]);
+        const buf = new ArrayBuffer(stat.size);
+        const readLen = fileIo.readSync(fdFile.fd, buf);
+        const view = new Uint8Array(buf, 0, readLen);
+        content = util.TextDecoder.create('utf-8').decodeToString(view);
+      } finally {
+        fileIo.closeSync(fdFile);
+      }
+      const payload: ExportPayload = JSON.parse(content) as ExportPayload;
+      if (!payload || !Array.isArray(payload.records)) {
+        this.getUIContext().getPromptAction().showToast({ message: '文件格式不正确，请选择备份文件' });
+        return;
+      }
+      const existKeys: Set<string> = new Set();
+      for (const r of this.recordList) {
+        existKeys.add(`${r.startTime}-${r.endTime}-${r.distance}`);
+      }
+      let added: number = 0;
+      let skipped: number = 0;
+      for (const rec of payload.records) {
+        const key: string = `${rec.startTime}-${rec.endTime}-${rec.distance}`;
+        if (existKeys.has(key)) {
+          skipped++;
+          continue;
+        }
+        const record: DriveRecord = {
+          startTime: rec.startTime,
+          endTime: rec.endTime,
+          distance: rec.distance,
+          date: rec.date || this.tsToDate(rec.startTime),
+          name: rec.name || '',
+          drivingDuration: rec.drivingDuration || 0,
+          segments: rec.segments || '',
+          segDistances: rec.segDistances || '',
+          label: rec.label || '其他'
+        };
+        await DbHelper.addRecord(record);
+        existKeys.add(key);
+        added++;
+      }
+      await this.loadHistory();
+      await this.loadStatistics();
+      const msg: string = skipped > 0 ? `导入 ${added} 条，跳过重复 ${skipped} 条` : `导入 ${added} 条`;
+      this.getUIContext().getPromptAction().showToast({ message: msg });
+    } catch (err) {
+      console.error('导入失败: ' + JSON.stringify(err));
+      this.getUIContext().getPromptAction().showToast({ message: '导入失败，请选择有效的备份文件' });
+    }
+  }
+
+  // 导入 / 导出功能说明
+  private showImportExportHelp() {
+    this.getUIContext().getPromptAction().showDialog({
+      title: '导入 / 导出说明',
+      message: '导出：把全部行程保存为 CSV 表格和 JSON 备份文件，可分享发送或保存到手机。\n\n导入：选择之前导出的 JSON 备份即可恢复行程，已存在的记录会自动跳过，不会重复导入。\n\n用途：更换手机或重装应用时，用备份把数据迁移过来。',
+      buttons: [
+        { text: '知道了', color: '#007DFF' }
+      ]
+    });
+  }
+
   build() {
     Stack() {
       Column() {
@@ -703,46 +980,75 @@ struct Index {
             .fontColor('#999999')
             .margin({ left: 4 })
         }
-        .margin({ bottom: 36 })
+        .margin({ bottom: 24 })
       } else {
-        Blank().height(72)
+        Blank().height(56)
       }
 
-      // 大圆按钮：根据三态变色变字
-      Button(this.driveStatus === 0 ? '开始行程' : (this.driveStatus === 1 ? '暂停' : '继续'))
-        .width(180)
-        .height(180)
-        .borderRadius(90)
-        .fontSize(24)
-        .fontWeight(FontWeight.Bold)
-        .backgroundColor(
-          this.driveStatus === 0 ? '#52C41A' :  // 空闲=绿色
-          this.driveStatus === 1 ? '#FA8C16' :  // 行驶中=橙色
-          '#52C41A'                              // 暂停=绿色
-        )
-        .onClick(() => {
-          if (this.driveStatus === 0) {
-            this.startDrive();
-          } else if (this.driveStatus === 1) {
-            this.pauseDrive();
-          } else {
-            this.resumeDrive();
+      // 结束行程后：当场选择本次类型，选完才落库
+      if (this.pendingRecord) {
+        Column() {
+          Text('本次行程类型')
+            .fontSize(15)
+            .fontColor('#333333')
+            .margin({ bottom: 16 })
+          Row() {
+            ForEach(this.labelList, (label: string) => {
+              Text(label)
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#007DFF')
+                .borderRadius(14)
+                .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                .margin({ left: 5, right: 5 })
+                .onClick(() => {
+                  this.commitPendingLabel(label);
+                })
+            }, (label: string) => label)
           }
-        })
-
-      // 行程中（行驶或暂停）显示结束按钮
-      if (this.driveStatus !== 0) {
-        Button('结束行程')
-          .width(120)
-          .height(40)
-          .fontSize(15)
-          .fontColor('#FFFFFF')
-          .backgroundColor('#FF4D4F')
-          .borderRadius(20)
-          .margin({ top: 24 })
+        }
+        .width('100%')
+        .padding(20)
+        .backgroundColor('#FFFFFF')
+        .borderRadius(12)
+        .margin({ bottom: 24 })
+      } else {
+        // 大圆按钮：根据三态变色变字
+        Button(this.driveStatus === 0 ? '开始行程' : (this.driveStatus === 1 ? '暂停' : '继续'))
+          .width(180)
+          .height(180)
+          .borderRadius(90)
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .backgroundColor(
+            this.driveStatus === 0 ? '#52C41A' :  // 空闲=绿色
+            this.driveStatus === 1 ? '#FA8C16' :  // 行驶中=橙色
+            '#52C41A'                              // 暂停=绿色
+          )
           .onClick(() => {
-            this.endDrive();
+            if (this.driveStatus === 0) {
+              this.startDrive();
+            } else if (this.driveStatus === 1) {
+              this.pauseDrive();
+            } else {
+              this.resumeDrive();
+            }
           })
+
+        // 行程中（行驶或暂停）显示结束按钮
+        if (this.driveStatus !== 0) {
+          Button('结束行程')
+            .width(120)
+            .height(40)
+            .fontSize(15)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#FF4D4F')
+            .borderRadius(20)
+            .margin({ top: 24 })
+            .onClick(() => {
+              this.endDrive();
+            })
+        }
       }
 
       Blank()
@@ -770,46 +1076,80 @@ struct Index {
 
   @Builder
   statisticsPage() {
-    Column() {
-      Text('里程统计')
-        .fontSize(28)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#007DFF')
-        .margin({ top: 60, bottom: 24 })
+    Scroll() {
+      Column() {
+        Text('里程统计')
+          .fontSize(28)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#007DFF')
+          .margin({ top: 60, bottom: 24 })
 
-      // 总览汇总卡片
-      Row() {
-        this.overviewCard('总里程', this.overallDistance, 2)
-        this.overviewCard('总次数', this.overallCount, 0)
-        this.overviewCard('平均每次', this.overallAvg, 2)
-      }
-      .width('100%')
-      .padding({ left: 20, right: 20, bottom: 8 })
+        // 总览汇总卡片
+        Row() {
+          this.overviewCard('总里程', this.overallDistance, 2)
+          this.overviewCard('总次数', this.overallCount, 0)
+          this.overviewCard('平均每次', this.overallAvg, 2)
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 8 })
 
-      Grid() {
-        GridItem() {
-          this.statCard('今日', this.dayTotal)
+        Grid() {
+          GridItem() {
+            this.statCard('今日', this.dayTotal)
+          }
+          GridItem() {
+            this.statCard('本周', this.weekTotal)
+          }
+          GridItem() {
+            this.statCard('本月', this.monthTotal)
+          }
+          GridItem() {
+            this.statCard('本年', this.yearTotal)
+          }
         }
-        GridItem() {
-          this.statCard('本周', this.weekTotal)
+        .columnsTemplate('1fr 1fr')
+        .rowsTemplate('1fr 1fr')
+        .height(240)
+        .padding({ left: 20, right: 20, top: 8, bottom: 8 })
+        .columnsGap(16)
+        .rowsGap(16)
+        .width('100%')
+
+        // 按标签汇总：通勤/健身/自驾/其他 各累计里程
+        Row() {
+          ForEach(this.labelList, (label: string) => {
+            Column() {
+              Text(label)
+                .fontSize(12)
+                .fontColor('#666666')
+              Text(this.labelTotal(label).toFixed(1))
+                .fontSize(18)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#007DFF')
+                .margin({ top: 4 })
+              Text('公里')
+                .fontSize(10)
+                .fontColor('#999999')
+                .margin({ top: 2 })
+            }
+            .layoutWeight(1)
+            .height(84)
+            .backgroundColor('#FFFFFF')
+            .borderRadius(12)
+            .justifyContent(FlexAlign.Center)
+            .margin({ left: 4, right: 4 })
+          }, (label: string) => label)
         }
-        GridItem() {
-          this.statCard('本月', this.monthTotal)
-        }
-        GridItem() {
-          this.statCard('本年', this.yearTotal)
-        }
+        .width('100%')
+        .padding({ left: 16, right: 16 })
+        .margin({ top: 20 })
+        .margin({ bottom: 24 })
       }
-      .columnsTemplate('1fr 1fr')
-      .rowsTemplate('1fr 1fr')
-      .layoutWeight(1)
-      .padding(20)
-      .columnsGap(16)
-      .rowsGap(16)
       .width('100%')
     }
     .width('100%')
     .height('100%')
+    .scrollBar(BarState.Off)
   }
 
   @Builder
@@ -847,20 +1187,76 @@ struct Index {
   @Builder
   historyPage() {
     Column() {
-      Text('历史行程')
-        .fontSize(28)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#007DFF')
-        .margin({ top: 60, bottom: 20 })
+      Row() {
+        Text('历史行程')
+          .fontSize(28)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#007DFF')
+        Row() {
+          Text('导入')
+            .fontSize(14)
+            .fontColor('#007DFF')
+            .backgroundColor('#F0F0F0')
+            .borderRadius(12)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .onClick(() => {
+              this.importRecords();
+            })
+          Text('导出')
+            .fontSize(14)
+            .fontColor('#007DFF')
+            .backgroundColor('#E8F1FF')
+            .borderRadius(12)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ left: 8 })
+            .onClick(() => {
+              this.exportRecords();
+            })
+          Text('?')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#007DFF')
+            .width(28)
+            .height(28)
+            .textAlign(TextAlign.Center)
+            .backgroundColor('#F0F0F0')
+            .borderRadius(14)
+            .margin({ left: 8 })
+            .onClick(() => {
+              this.showImportExportHelp();
+            })
+        }
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      .margin({ top: 60, bottom: 20 })
 
-      if (this.recordList.length === 0) {
-        Text('暂无行程记录')
+      // 标签筛选：全部/通勤/健身/自驾/其他
+      Row() {
+        ForEach(['全部'].concat(this.labelList), (label: string) => {
+          Text(label)
+            .fontSize(12)
+            .fontColor(this.filterLabel === label ? '#FFFFFF' : '#666666')
+            .backgroundColor(this.filterLabel === label ? '#007DFF' : '#F0F0F0')
+            .borderRadius(12)
+            .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+            .margin({ left: 4, right: 4 })
+            .onClick(() => {
+              this.filterLabel = label;
+            })
+        }, (label: string) => label)
+      }
+      .margin({ bottom: 12 })
+
+      if (this.filteredRecords().length === 0) {
+        Text(this.recordList.length === 0 ? '暂无行程记录' : `该类型暂无行程`)
           .fontSize(16)
           .fontColor('#999999')
           .margin({ top: 100 })
       } else {
         List() {
-          ForEach(this.recordList, (item: DriveRecord) => {
+          ForEach(this.filteredRecords(), (item: DriveRecord) => {
             ListItem() {
               if (item.id === this.editingId) {
                 Row() {
@@ -895,13 +1291,50 @@ struct Index {
                 .backgroundColor('#FFFFFF')
                 .borderRadius(12)
                 .margin({ bottom: 12 })
+              } else if (item.id === this.editingLabelId) {
+                Row() {
+                  ForEach(this.labelList, (label: string) => {
+                    Text(label)
+                      .fontSize(12)
+                      .fontColor((item.label || '其他') === label ? '#FFFFFF' : '#666666')
+                      .backgroundColor((item.label || '其他') === label ? '#007DFF' : '#F0F0F0')
+                      .borderRadius(12)
+                      .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                      .margin({ right: 8 })
+                      .onClick(() => {
+                        this.confirmLabel(item.id!, label);
+                      })
+                  }, (label: string) => label)
+                  Text('取消')
+                    .fontSize(12)
+                    .fontColor('#999999')
+                    .margin({ left: 8 })
+                    .onClick(() => {
+                      this.editingLabelId = -1;
+                    })
+                }
+                .width('100%')
+                .padding(12)
+                .backgroundColor('#FFFFFF')
+                .borderRadius(12)
+                .margin({ bottom: 12 })
               } else {
                 Row() {
                   Column() {
-                    Text(item.name || item.date)
-                      .fontSize(16)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#333333')
+                    Row() {
+                      Text(item.name || item.date)
+                        .fontSize(16)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor('#333333')
+                      // 行程标签徽标
+                      Text(item.label || '其他')
+                        .fontSize(10)
+                        .fontColor('#007DFF')
+                        .backgroundColor('#E8F1FF')
+                        .borderRadius(8)
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .margin({ left: 8 })
+                    }
 
                     // 分段时间显示：如果有分段记录就多行，没有就显示单行
                     if (this.parseSegments(item).length > 1) {
@@ -911,6 +1344,9 @@ struct Index {
                           Text(`${this.formatTime(seg[0])} - ${this.formatTime(seg[1])} · ${this.formatMs(seg[1] - seg[0])}`)
                             .fontSize(12)
                             .fontColor('#BBBBBB')
+                            .layoutWeight(1)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
                           // 每段里程
                           Text(`${this.parseSegDistances(item)[idx]?.toFixed(2) ?? '0.00'} km`)
                             .fontSize(12)
@@ -929,11 +1365,14 @@ struct Index {
                       Text(`${this.formatTime(item.startTime)} - ${this.formatTime(item.endTime)} · ${this.formatDuration(item)}`)
                         .fontSize(12)
                         .fontColor('#BBBBBB')
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .margin({ top: 4 })
                     }
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
+                  .constraintSize({ maxWidth: '72%' })
 
                   Column() {
                     Text(`${item.distance.toFixed(2)} km`)
@@ -955,7 +1394,18 @@ struct Index {
                         .fontColor('#007DFF')
                         .onClick(() => {
                           this.editingId = item.id!;
+                          this.editingLabelId = -1;
                           this.editName = item.name || '';
+                        })
+                      Text('  |  ')
+                        .fontSize(12)
+                        .fontColor('#DDDDDD')
+                      Text('分类')
+                        .fontSize(12)
+                        .fontColor('#007DFF')
+                        .onClick(() => {
+                          this.editingLabelId = item.id!;
+                          this.editingId = -1;
                         })
                       Text('  |  ')
                         .fontSize(12)
@@ -970,6 +1420,8 @@ struct Index {
                     .margin({ top: 6 })
                   }
                   .alignItems(HorizontalAlign.End)
+                  .flexShrink(0)
+                  .margin({ left: 8 })
                 }
                 .width('100%')
                 .padding(16)

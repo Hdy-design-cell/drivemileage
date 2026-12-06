@@ -13,6 +13,7 @@ export interface DriveRecord {
   drivingDuration?: number; // 实际行驶时长（扣除暂停），毫秒
   segments?: string; // 分段时间JSON，格式 [[段开始,段结束],...]，毫秒时间戳
   segDistances?: string; // 分段里程JSON，格式 [0.05, 0.08,...]，公里
+  label?: string; // 行程标签：通勤/健身/自驾/其他
 }
 
 export class DbHelper {
@@ -32,7 +33,7 @@ export class DbHelper {
           return;
         }
         DbHelper.rdbStore = store;
-        // 创建行程表（新装用户直接带 name、drivingDuration、segments 列）
+        // 创建行程表（新装用户直接带 name、drivingDuration、segments、label 列）
         const createSql: string = `CREATE TABLE IF NOT EXISTS ${DbHelper.TABLE_NAME} (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           startTime INTEGER,
@@ -42,7 +43,8 @@ export class DbHelper {
           name TEXT,
           drivingDuration INTEGER,
           segments TEXT,
-          segDistances TEXT
+          segDistances TEXT,
+          label TEXT
         )`;
         store.executeSql(createSql, (execErr: BusinessError) => {
           if (execErr) {
@@ -69,6 +71,11 @@ export class DbHelper {
           store.executeSql(alterSegDistSql, () => {
             // 列已存在或加列成功，都算通过
           });
+          // 老版本升级：补 label 列
+          const alterLabelSql: string = `ALTER TABLE ${DbHelper.TABLE_NAME} ADD COLUMN label TEXT`;
+          store.executeSql(alterLabelSql, () => {
+            // 列已存在或加列成功，都算通过
+          });
           resolve();
         });
       });
@@ -90,7 +97,8 @@ export class DbHelper {
         'name': record.name ?? '',
         'drivingDuration': record.drivingDuration ?? 0,
         'segments': record.segments ?? '',
-        'segDistances': record.segDistances ?? ''
+        'segDistances': record.segDistances ?? '',
+        'label': record.label ?? '其他'
       };
       DbHelper.rdbStore.insert(DbHelper.TABLE_NAME, value, (err: BusinessError, rowId: number) => {
         if (err) {
@@ -117,7 +125,8 @@ export class DbHelper {
         }
         let total: number = 0;
         if (result.goToFirstRow()) {
-          total = result.getDouble(result.getColumnIndex('total')) || 0;
+          // 直接按第 0 列读取聚合值，避免别名在不同 RDB 版本下取不到列
+          total = result.getDouble(0) || 0;
         }
         result.close();
         resolve(Math.round(total * 100) / 100);
@@ -144,6 +153,7 @@ export class DbHelper {
           const drivingIndex: number = result.getColumnIndex('drivingDuration');
           const segmentsIndex: number = result.getColumnIndex('segments');
           const segDistIndex: number = result.getColumnIndex('segDistances');
+          const labelIndex: number = result.getColumnIndex('label');
           records.push({
             id: result.getLong(result.getColumnIndex('id')),
             startTime: result.getLong(result.getColumnIndex('startTime')),
@@ -153,7 +163,8 @@ export class DbHelper {
             name: result.getString(nameIndex) || undefined,
             drivingDuration: drivingIndex >= 0 ? result.getLong(drivingIndex) : 0,
             segments: segmentsIndex >= 0 ? result.getString(segmentsIndex) || '' : '',
-            segDistances: segDistIndex >= 0 ? result.getString(segDistIndex) || '' : ''
+            segDistances: segDistIndex >= 0 ? result.getString(segDistIndex) || '' : '',
+            label: labelIndex >= 0 ? result.getString(labelIndex) || '' : ''
           });
         }
         result.close();
@@ -171,6 +182,24 @@ export class DbHelper {
       }
       const sql: string = `UPDATE ${DbHelper.TABLE_NAME} SET name = ? WHERE id = ?`;
       DbHelper.rdbStore.executeSql(sql, [name, id], (err: BusinessError) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
+  // 修改行程标签
+  static updateRecordLabel(id: number, label: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (DbHelper.rdbStore === null) {
+        reject(new Error('数据库未初始化'));
+        return;
+      }
+      const sql: string = `UPDATE ${DbHelper.TABLE_NAME} SET label = ? WHERE id = ?`;
+      DbHelper.rdbStore.executeSql(sql, [label, id], (err: BusinessError) => {
         if (err) {
           reject(err);
         } else {
