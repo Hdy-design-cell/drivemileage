@@ -65,6 +65,8 @@ struct Index {
   // 重命名编辑状态
   @State editingId: number = -1;
   @State editName: string = '';
+  // 详情卡片内的改名编辑态（独立于列表内联编辑，避免双份渲染）
+  @State detailEditing: boolean = false;
   // 历史页筛选标签
   @State filterLabel: string = '全部';
   // 结束行程后待分类的临时记录，选完标签再落库
@@ -548,6 +550,7 @@ struct Index {
     this.editingLabelId = -1;
     this.recordList = await DbHelper.getAllRecords();
     this.loadStatistics();
+    this.syncDetailRecord(id);
     this.getUIContext().getPromptAction().showToast({ message: '已更新类型' });
   }
 
@@ -577,6 +580,16 @@ struct Index {
     const target: DriveRecord | undefined = this.getLabelTarget();
     const current: string = target ? (target.label || '其他') : '其他';
     return current === label;
+  }
+
+  // 保存改名/分类后，同步刷新当前详情卡片展示的记录
+  private syncDetailRecord(id: number) {
+    if (this.detailRecord && this.detailRecord.id === id) {
+      const found: DriveRecord | undefined = this.recordList.find((r: DriveRecord) => r.id === id);
+      if (found) {
+        this.detailRecord = found;
+      }
+    }
   }
 
   private async loadStatistics() {
@@ -643,12 +656,17 @@ struct Index {
     return this.formatMs(ms);
   }
 
-  // 毫秒转可读时长
+  // 毫秒转可读时长：不足 1 分钟按秒显示
   private formatMs(ms: number): string {
+    if (ms < 60000) {
+      const sec: number = Math.round(ms / 1000);
+      if (sec >= 60) {
+        return '1分钟';
+      }
+      return `${Math.max(sec, 0)}秒`;
+    }
     const minutes: number = Math.round(ms / 60000);
-    if (minutes < 1) {
-      return '不足1分钟';
-    } else if (minutes < 60) {
+    if (minutes < 60) {
       return `${minutes}分钟`;
     } else {
       const hours: number = Math.floor(minutes / 60);
@@ -703,8 +721,10 @@ struct Index {
     }
     await DbHelper.updateRecordName(id, name);
     this.editingId = -1;
+    this.detailEditing = false;
     this.recordList = [];
     this.recordList = await DbHelper.getAllRecords();
+    this.syncDetailRecord(id);
     this.getUIContext().getPromptAction().showToast({ message: '已重命名' });
   }
 
@@ -1065,14 +1085,14 @@ struct Index {
       if (this.showOnboarding) {
         this.onboardingOverlay()
       }
+      if (this.detailRecord) {
+        this.detailOverlay()
+      }
       if (this.showSettings) {
         this.settingsOverlay()
       }
       if (this.editingLabelId >= 0) {
         this.labelPickerOverlay()
-      }
-      if (this.detailRecord) {
-        this.detailOverlay()
       }
     }
     .width('100%')
@@ -1310,6 +1330,38 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#1A1A1A')
           .margin({ bottom: 16 })
+        if (this.detailRecord && this.detailEditing) {
+          Row({ space: 8 }) {
+            TextInput({ text: this.editName, placeholder: '输入行程名称' })
+              .layoutWeight(1)
+              .height(40)
+              .fontColor('#333333')
+              .placeholderColor('#999999')
+              .backgroundColor('#F5F7FA')
+              .borderRadius(8)
+              .onChange((value: string) => {
+                this.editName = value;
+              })
+            Button('保存')
+              .height(40)
+              .fontSize(14)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#007DFF')
+              .onClick(() => {
+                this.confirmRename(this.detailRecord!.id!);
+              })
+            Button('取消')
+              .height(40)
+              .fontSize(14)
+              .fontColor('#999999')
+              .backgroundColor('#F0F0F0')
+              .onClick(() => {
+                this.detailEditing = false;
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 12 })
+        }
         if (this.detailRecord) {
           // 主信息：里程大字 + 日期/用时/均速
           Column() {
@@ -1377,6 +1429,33 @@ struct Index {
               .fontColor('#333333')
               .margin({ top: 10 })
           }
+
+          // 操作入口：改名、分类、油耗设置
+          Row({ space: 18 }) {
+            Text('改名')
+              .fontSize(13)
+              .fontColor('#007DFF')
+              .onClick(() => {
+                this.detailEditing = true;
+                this.editName = this.detailRecord!.name || '';
+              })
+            Text('分类')
+              .fontSize(13)
+              .fontColor('#007DFF')
+              .onClick(() => {
+                this.editingLabelId = this.detailRecord!.id!;
+              })
+            Text('油耗设置')
+              .fontSize(13)
+              .fontColor('#007DFF')
+              .onClick(() => {
+                this.fuelInput = String(this.fuelPer100);
+                this.showSettings = true;
+              })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .margin({ top: 18 })
         }
 
         Button('知道了')
@@ -1389,6 +1468,7 @@ struct Index {
           .margin({ top: 20 })
           .onClick(() => {
             this.detailRecord = null;
+            this.detailEditing = false;
           })
       }
       .width('86%')
@@ -1990,7 +2070,7 @@ struct Index {
                 .margin({ bottom: 12 })
               }
             }
-          }, (item: DriveRecord) => `${item.id}-${item.name || ''}`)
+          }, (item: DriveRecord) => `${item.id}-${item.name || ''}-${item.label || ''}-${item.distance}`)
         }
         .width('100%')
         .layoutWeight(1)
