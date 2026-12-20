@@ -30,6 +30,11 @@ interface ExportPayload {
   records: ExportRecord[];
 }
 
+interface ValidSegment {
+  seg: number[];
+  dist: number;
+}
+
 interface OnboardingStep {
   title: string;
   desc: string;
@@ -66,6 +71,8 @@ struct Index {
   @State pendingRecord: DriveRecord | null = null;
   // 历史条目正在编辑的标签 id，-1 表示无
   @State editingLabelId: number = -1;
+  // 当前查看详情的记录，null 表示详情关闭
+  @State detailRecord: DriveRecord | null = null;
   // 说明书与新手教程覆盖层状态
   @State showManual: boolean = false;
   @State showOnboarding: boolean = false;
@@ -674,6 +681,20 @@ struct Index {
     }
   }
 
+  // 过滤空段：时长为 0 或里程为 0 的挂空噪音段都不展示，同步对应里程
+  private validSegments(item: DriveRecord): ValidSegment[] {
+    const segs: number[][] = this.parseSegments(item);
+    const dists: number[] = this.parseSegDistances(item);
+    const out: ValidSegment[] = [];
+    segs.forEach((seg: number[], i: number) => {
+      const dist: number = dists[i] ?? 0;
+      if (seg[1] - seg[0] > 0 && dist > 0) {
+        out.push({ seg: seg, dist: dist });
+      }
+    });
+    return out;
+  }
+
   private async confirmRename(id: number) {
     const name: string = this.editName.trim();
     if (name.length === 0) {
@@ -706,38 +727,29 @@ struct Index {
     });
   }
 
-  // 行程详情弹窗：平均速度、估算油耗等
+  // 行程详情：当前查看的记录挂到 detailRecord，由 detailOverlay 渲染
   private showDetail(item: DriveRecord) {
-    const durationMs: number = item.drivingDuration && item.drivingDuration > 0 ? item.drivingDuration : item.endTime - item.startTime;
-    const hours: number = durationMs / 3600000;
-    const avgSpeed: number = hours > 0 ? Math.round((item.distance / hours) * 10) / 10 : 0;
-    const segs: number[][] = this.parseSegments(item);
-    const segDists: number[] = this.parseSegDistances(item);
-    const segCount: number = segs.length > 0 ? segs.length : 1;
-    const label: string = item.label || '其他';
-    let message: string = `日期：${item.date}\n` +
-      `里程：${item.distance.toFixed(2)} 公里\n` +
-      `用时：${this.formatMs(durationMs)}\n` +
-      `平均速度：${avgSpeed.toFixed(1)} km/h\n` +
-      `行驶段数：${segCount} 段`;
-    // 逐段列出起止时间、时长与里程
-    if (segs.length > 1) {
-      segs.forEach((seg: number[], idx: number) => {
-        const segTime: string = this.formatMs(seg[1] - seg[0]);
-        const segDist: string = (segDists[idx] ?? 0).toFixed(2);
-        message += `\n第${idx + 1}段：${this.formatTime(seg[0])} - ${this.formatTime(seg[1])}（${segTime}）· ${segDist} km`;
-      });
+    this.detailRecord = item;
+  }
+
+  // 行驶时长（毫秒）：优先 drivingDuration，旧记录回退总跨度
+  private detailDurationMs(item: DriveRecord): number {
+    return item.drivingDuration && item.drivingDuration > 0 ? item.drivingDuration : item.endTime - item.startTime;
+  }
+
+  // 平均速度 km/h
+  private detailAvgSpeed(item: DriveRecord): number {
+    const hours: number = this.detailDurationMs(item) / 3600000;
+    return hours > 0 ? Math.round((item.distance / hours) * 10) / 10 : 0;
+  }
+
+  // 暂停时长（毫秒）= 总跨度 − 行驶时长；旧记录无行驶时长记为 0；不足 1 秒的抖动忽略
+  private detailPausedMs(item: DriveRecord): number {
+    if (!item.drivingDuration || item.drivingDuration <= 0) {
+      return 0;
     }
-    // 健身（步行/骑行）不估算油耗；其余按设置的百公里油耗估算
-    if (label !== '健身') {
-      const fuel: number = Math.round(item.distance * this.fuelPer100 / 100 * 100) / 100;
-      message += `\n估算油耗：约 ${fuel.toFixed(2)} 升（按 ${this.fuelPer100} L/100km）`;
-    }
-    this.getUIContext().getPromptAction().showDialog({
-      title: '行程详情',
-      message: message,
-      buttons: [{ text: '知道了', color: '#007DFF' }]
-    });
+    const paused: number = (item.endTime - item.startTime) - item.drivingDuration;
+    return paused >= 1000 ? paused : 0;
   }
 
   // CSV 字段转义：含逗号、引号、换行时用双引号包裹并转义内部引号
@@ -1059,6 +1071,9 @@ struct Index {
       if (this.editingLabelId >= 0) {
         this.labelPickerOverlay()
       }
+      if (this.detailRecord) {
+        this.detailOverlay()
+      }
     }
     .width('100%')
     .height('100%')
@@ -1271,6 +1286,110 @@ struct Index {
         }
         .width('100%')
         .margin({ top: 20 })
+      }
+      .width('86%')
+      .padding(24)
+      .backgroundColor('#FFFFFF')
+      .borderRadius(16)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('rgba(0,0,0,0.45)')
+  }
+
+  private detailFuel(item: DriveRecord): number {
+    return Math.round(item.distance * this.fuelPer100 / 100 * 100) / 100;
+  }
+
+  @Builder
+  detailOverlay() {
+    Stack() {
+      Column() {
+        Text('行程详情')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#1A1A1A')
+          .margin({ bottom: 16 })
+        if (this.detailRecord) {
+          // 主信息：里程大字 + 日期/用时/均速
+          Column() {
+            Row() {
+              Text(this.detailRecord.distance.toFixed(2))
+                .fontSize(28)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#007DFF')
+              Text('公里')
+                .fontSize(14)
+                .fontColor('#999999')
+                .margin({ left: 6 })
+            }
+            Text(`${this.detailRecord.date} · ${this.formatMs(this.detailDurationMs(this.detailRecord))} · 均速 ${this.detailAvgSpeed(this.detailRecord).toFixed(1)} km/h`)
+              .fontSize(12)
+              .fontColor('#999999')
+              .margin({ top: 8 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor('#F5F7FA')
+          .borderRadius(12)
+          .alignItems(HorizontalAlign.Center)
+
+          // 分段明细（过滤空段后多于一段才显示）
+          if (this.validSegments(this.detailRecord).length > 1) {
+            Text('分段明细')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#333333')
+              .margin({ top: 16, bottom: 4 })
+            ForEach(this.validSegments(this.detailRecord), (s: ValidSegment, idx: number) => {
+              Row() {
+                Text(`第${idx + 1}段  ${this.formatTime(s.seg[0])} - ${this.formatTime(s.seg[1])}`)
+                  .fontSize(12)
+                  .fontColor('#555555')
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(`${this.formatMs(s.seg[1] - s.seg[0])} · ${s.dist.toFixed(2)} km`)
+                  .fontSize(12)
+                  .fontColor('#999999')
+                  .margin({ left: 8 })
+              }
+              .width('100%')
+              .padding({ top: 6, bottom: 6 })
+              .border({ width: { bottom: 1 }, color: '#F0F0F0' })
+            }, (s: ValidSegment, idx: number) => `${s.seg[0]}-${s.seg[1]}`)
+          }
+
+          // 暂停时长（有暂停才显示）
+          if (this.detailPausedMs(this.detailRecord) > 0) {
+            Text(`暂停：${this.formatMs(this.detailPausedMs(this.detailRecord))}`)
+              .fontSize(12)
+              .fontColor('#999999')
+              .margin({ top: 10 })
+          }
+
+          // 估算油耗（健身不计）
+          if ((this.detailRecord.label || '其他') !== '健身') {
+            Text(`估算油耗：约 ${this.detailFuel(this.detailRecord).toFixed(2)} 升（按 ${this.fuelPer100} L/100km）`)
+              .fontSize(13)
+              .fontColor('#333333')
+              .margin({ top: 10 })
+          }
+        }
+
+        Button('知道了')
+          .width('100%')
+          .height(44)
+          .fontSize(15)
+          .fontColor('#666666')
+          .backgroundColor('#F5F7FA')
+          .borderRadius(22)
+          .margin({ top: 20 })
+          .onClick(() => {
+            this.detailRecord = null;
+          })
       }
       .width('86%')
       .padding(24)
@@ -1777,25 +1896,25 @@ struct Index {
                         .margin({ left: 8 })
                     }
 
-                    // 分段时间显示：如果有分段记录就多行，没有就显示单行
-                    if (this.parseSegments(item).length > 1) {
+                    // 分段时间显示：过滤空段后多于一段则逐行，否则单行
+                    if (this.validSegments(item).length > 1) {
                       // 有多段：逐行显示每一段
-                      ForEach(this.parseSegments(item), (seg: number[], idx: number) => {
+                      ForEach(this.validSegments(item), (s: ValidSegment, idx: number) => {
                         Row() {
-                          Text(`${this.formatTime(seg[0])} - ${this.formatTime(seg[1])}`)
+                          Text(`${this.formatTime(s.seg[0])} - ${this.formatTime(s.seg[1])}`)
                             .fontSize(12)
                             .fontColor('#BBBBBB')
                             .layoutWeight(1)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                           // 每段里程
-                          Text(`${this.parseSegDistances(item)[idx]?.toFixed(2) ?? '0.00'} km`)
+                          Text(`${s.dist.toFixed(2)} km`)
                             .fontSize(12)
                             .fontColor('#999999')
                             .margin({ left: 8 })
                         }
                         .margin({ top: 2 })
-                      }, (seg: number[], idx: number) => `${seg[0]}-${seg[1]}`)
+                      }, (s: ValidSegment, idx: number) => `${s.seg[0]}-${s.seg[1]}`)
                       Text(`总行驶：${this.formatDuration(item)} · ${item.distance.toFixed(2)} km`)
                         .fontSize(12)
                         .fontColor('#007DFF')
