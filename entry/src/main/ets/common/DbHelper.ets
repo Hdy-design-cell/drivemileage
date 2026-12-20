@@ -198,8 +198,10 @@ export class DbHelper {
         reject(new Error('数据库未初始化'));
         return;
       }
-      const sql: string = `UPDATE ${DbHelper.TABLE_NAME} SET label = ? WHERE id = ?`;
-      DbHelper.rdbStore.executeSql(sql, [label, id], (err: BusinessError) => {
+      const values: relationalStore.ValuesBucket = { 'label': label };
+      const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(DbHelper.TABLE_NAME);
+      predicates.equalTo('id', id);
+      DbHelper.rdbStore.update(values, predicates, (err: BusinessError) => {
         if (err) {
           reject(err);
         } else {

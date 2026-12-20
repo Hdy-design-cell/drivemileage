@@ -544,6 +544,12 @@ struct Index {
     this.getUIContext().getPromptAction().showToast({ message: '已更新类型' });
   }
 
+  private isLabelActive(label: string): boolean {
+    const target: DriveRecord | undefined = this.recordList.find((r: DriveRecord) => r.id === this.editingLabelId);
+    const current: string = target ? (target.label || '其他') : '其他';
+    return current === label;
+  }
+
   private async loadStatistics() {
     const now: Date = new Date();
     const year: number = now.getFullYear();
@@ -1018,6 +1024,9 @@ struct Index {
       if (this.showSettings) {
         this.settingsOverlay()
       }
+      if (this.editingLabelId >= 0) {
+        this.labelPickerOverlay()
+      }
     }
     .width('100%')
     .height('100%')
@@ -1230,6 +1239,50 @@ struct Index {
         }
         .width('100%')
         .margin({ top: 20 })
+      }
+      .width('86%')
+      .padding(24)
+      .backgroundColor('#FFFFFF')
+      .borderRadius(16)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('rgba(0,0,0,0.45)')
+  }
+
+  @Builder
+  labelPickerOverlay() {
+    Stack() {
+      Column() {
+        Text('修改分类')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#1A1A1A')
+          .margin({ bottom: 16 })
+        Row({ space: 10 }) {
+          ForEach(this.labelList, (label: string) => {
+            Text(label)
+              .fontSize(14)
+              .fontColor(this.isLabelActive(label) ? '#FFFFFF' : '#666666')
+              .backgroundColor(this.isLabelActive(label) ? '#007DFF' : '#F0F0F0')
+              .borderRadius(14)
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .onClick(() => {
+                this.confirmLabel(this.editingLabelId, label);
+              })
+          }, (label: string) => label)
+        }
+        .margin({ bottom: 20 })
+        Button('取消')
+          .width('100%')
+          .height(44)
+          .fontSize(15)
+          .fontColor('#666666')
+          .backgroundColor('#F5F7FA')
+          .borderRadius(22)
+          .onClick(() => {
+            this.editingLabelId = -1;
+          })
       }
       .width('86%')
       .padding(24)
@@ -1634,33 +1687,6 @@ struct Index {
                     .backgroundColor('#F0F0F0')
                     .onClick(() => {
                       this.editingId = -1;
-                    })
-                }
-                .width('100%')
-                .padding(12)
-                .backgroundColor('#FFFFFF')
-                .borderRadius(12)
-                .margin({ bottom: 12 })
-              } else if (item.id === this.editingLabelId) {
-                Row() {
-                  ForEach(this.labelList, (label: string) => {
-                    Text(label)
-                      .fontSize(12)
-                      .fontColor((item.label || '其他') === label ? '#FFFFFF' : '#666666')
-                      .backgroundColor((item.label || '其他') === label ? '#007DFF' : '#F0F0F0')
-                      .borderRadius(12)
-                      .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                      .margin({ right: 8 })
-                      .onClick(() => {
-                        this.confirmLabel(item.id!, label);
-                      })
-                  }, (label: string) => label)
-                  Text('取消')
-                    .fontSize(12)
-                    .fontColor('#999999')
-                    .margin({ left: 8 })
-                    .onClick(() => {
-                      this.editingLabelId = -1;
                     })
                 }
                 .width('100%')
