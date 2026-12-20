@@ -1691,17 +1691,19 @@ struct Index {
             } else {
               Column() {
                 Row({ space: 8 }) {
-                  TextInput({ text: this.editFuelActual, placeholder: '实际油量（升）' })
+                  TextInput({ text: this.editFuelActual, placeholder: '油量（升）' })
                     .type(InputType.NUMBER_DECIMAL)
                     .layoutWeight(1)
                     .height(40)
+                    .fontSize(13)
                     .backgroundColor('#F5F7FA')
                     .borderRadius(8)
                     .onChange((v: string) => { this.editFuelActual = v; })
-                  TextInput({ text: this.editOverride, placeholder: '本条系数' })
+                  TextInput({ text: this.editOverride, placeholder: '百公里系数' })
                     .type(InputType.NUMBER_DECIMAL)
                     .layoutWeight(1)
                     .height(40)
+                    .fontSize(13)
                     .backgroundColor('#F5F7FA')
                     .borderRadius(8)
                     .onChange((v: string) => { this.editOverride = v; })
@@ -1724,7 +1726,7 @@ struct Index {
               }
               .width('100%')
               .margin({ top: 10 })
-              Text('系数留空则跟随全局；0 表示跟随全局')
+              Text('百公里系数单位 L/100km；留空或填 0 则跟随全局')
                 .fontSize(11)
                 .fontColor('#BBBBBB')
                 .margin({ top: 4 })
