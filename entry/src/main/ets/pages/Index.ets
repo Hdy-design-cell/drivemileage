@@ -711,13 +711,23 @@ struct Index {
     const durationMs: number = item.drivingDuration && item.drivingDuration > 0 ? item.drivingDuration : item.endTime - item.startTime;
     const hours: number = durationMs / 3600000;
     const avgSpeed: number = hours > 0 ? Math.round((item.distance / hours) * 10) / 10 : 0;
-    const segCount: number = this.parseSegments(item).length > 0 ? this.parseSegments(item).length : 1;
+    const segs: number[][] = this.parseSegments(item);
+    const segDists: number[] = this.parseSegDistances(item);
+    const segCount: number = segs.length > 0 ? segs.length : 1;
     const label: string = item.label || '其他';
     let message: string = `日期：${item.date}\n` +
       `里程：${item.distance.toFixed(2)} 公里\n` +
       `用时：${this.formatMs(durationMs)}\n` +
       `平均速度：${avgSpeed.toFixed(1)} km/h\n` +
       `行驶段数：${segCount} 段`;
+    // 逐段列出起止时间、时长与里程
+    if (segs.length > 1) {
+      segs.forEach((seg: number[], idx: number) => {
+        const segTime: string = this.formatMs(seg[1] - seg[0]);
+        const segDist: string = (segDists[idx] ?? 0).toFixed(2);
+        message += `\n第${idx + 1}段：${this.formatTime(seg[0])} - ${this.formatTime(seg[1])}（${segTime}）· ${segDist} km`;
+      });
+    }
     // 健身（步行/骑行）不估算油耗；其余按设置的百公里油耗估算
     if (label !== '健身') {
       const fuel: number = Math.round(item.distance * this.fuelPer100 / 100 * 100) / 100;
@@ -1772,7 +1782,7 @@ struct Index {
                       // 有多段：逐行显示每一段
                       ForEach(this.parseSegments(item), (seg: number[], idx: number) => {
                         Row() {
-                          Text(`${this.formatTime(seg[0])} - ${this.formatTime(seg[1])} · ${this.formatMs(seg[1] - seg[0])}`)
+                          Text(`${this.formatTime(seg[0])} - ${this.formatTime(seg[1])}`)
                             .fontSize(12)
                             .fontColor('#BBBBBB')
                             .layoutWeight(1)
@@ -1793,7 +1803,7 @@ struct Index {
                         .margin({ top: 4 })
                     } else {
                       // 单段或旧记录：显示一行
-                      Text(`${this.formatTime(item.startTime)} - ${this.formatTime(item.endTime)} · ${this.formatDuration(item)}`)
+                      Text(`${this.formatTime(item.startTime)} - ${this.formatTime(item.endTime)}`)
                         .fontSize(12)
                         .fontColor('#BBBBBB')
                         .maxLines(1)
