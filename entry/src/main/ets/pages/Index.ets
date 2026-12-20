@@ -70,6 +70,10 @@ struct Index {
   @State showManual: boolean = false;
   @State showOnboarding: boolean = false;
   @State onStep: number = 0;
+  // 油耗参数：百公里油耗 L/100km，可在说明书内修改
+  @State fuelPer100: number = 8;
+  @State showSettings: boolean = false;
+  @State fuelInput: string = '8';
   // 标签选项（固定四种，覆盖通勤/健身/自驾/其他场景）
   private readonly labelList: string[] = ['通勤', '健身', '自驾', '其他'];
 
@@ -111,6 +115,7 @@ struct Index {
     this.preheatGps();
     this.checkDriveState();
     this.checkOnboarding();
+    this.loadSettings();
   }
 
   // ===== 行程存档：防止App被杀后里程丢失 =====
@@ -678,17 +683,21 @@ struct Index {
     const durationMs: number = item.drivingDuration && item.drivingDuration > 0 ? item.drivingDuration : item.endTime - item.startTime;
     const hours: number = durationMs / 3600000;
     const avgSpeed: number = hours > 0 ? Math.round((item.distance / hours) * 10) / 10 : 0;
-    // 按百公里8升估算油耗
-    const fuel: number = Math.round(item.distance * 8 * 100) / 100;
     const segCount: number = this.parseSegments(item).length > 0 ? this.parseSegments(item).length : 1;
+    const label: string = item.label || '其他';
+    let message: string = `日期：${item.date}\n` +
+      `里程：${item.distance.toFixed(2)} 公里\n` +
+      `用时：${this.formatMs(durationMs)}\n` +
+      `平均速度：${avgSpeed.toFixed(1)} km/h\n` +
+      `行驶段数：${segCount} 段`;
+    // 健身（步行/骑行）不估算油耗；其余按设置的百公里油耗估算
+    if (label !== '健身') {
+      const fuel: number = Math.round(item.distance * this.fuelPer100 / 100 * 100) / 100;
+      message += `\n估算油耗：约 ${fuel.toFixed(2)} 升（按 ${this.fuelPer100} L/100km）`;
+    }
     this.getUIContext().getPromptAction().showDialog({
       title: '行程详情',
-      message: `日期：${item.date}\n` +
-        `里程：${item.distance.toFixed(2)} 公里\n` +
-        `用时：${this.formatMs(durationMs)}\n` +
-        `平均速度：${avgSpeed.toFixed(1)} km/h\n` +
-        `行驶段数：${segCount} 段\n` +
-        `估算油耗：约 ${fuel.toFixed(2)} 升（按 8L/100km）`,
+      message: message,
       buttons: [{ text: '知道了', color: '#007DFF' }]
     });
   }
@@ -895,6 +904,40 @@ struct Index {
     this.showManual = false;
   }
 
+  // ===== 油耗设置 =====
+  private async loadSettings() {
+    try {
+      const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'settings_store');
+      const v: number = pref.getSync('fuelPer100', 8) as number;
+      if (v > 0) {
+        this.fuelPer100 = v;
+        this.fuelInput = String(v);
+      }
+    } catch (e) {
+      console.error('读取油耗设置失败: ' + JSON.stringify(e));
+    }
+  }
+
+  private openSettings() {
+    this.fuelInput = String(this.fuelPer100);
+    this.showSettings = true;
+  }
+
+  private async saveSettings() {
+    const v: number = Number(this.fuelInput);
+    if (!isNaN(v) && v > 0) {
+      this.fuelPer100 = Math.round(v * 10) / 10;
+      try {
+        const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'settings_store');
+        pref.putSync('fuelPer100', this.fuelPer100);
+        await pref.flush();
+      } catch (e) {
+        console.error('保存油耗设置失败: ' + JSON.stringify(e));
+      }
+    }
+    this.showSettings = false;
+  }
+
   // ===== 新手教程 =====
   private async checkOnboarding() {
     try {
@@ -972,6 +1015,9 @@ struct Index {
       if (this.showOnboarding) {
         this.onboardingOverlay()
       }
+      if (this.showSettings) {
+        this.settingsOverlay()
+      }
     }
     .width('100%')
     .height('100%')
@@ -1022,7 +1068,7 @@ struct Index {
           Column() {
             this.manualSection('① 开始记录', '点首页中间的大圆按钮「开始行程」，App 通过手机定位累计行驶里程，页面上方实时显示当前里程和速度。')
             this.manualSection('② 暂停 / 继续', '行驶中按钮变为「暂停」，临时停下时点一下；需要继续时点「继续」，里程接着累计。')
-            this.manualSection('③ 结束并分类', '点「结束行程」后，选一个类型（通勤 / 健身 / 自驾 / 其他），本次行程才会保存到历史。')
+            this.manualSection('③ 结束并分类', '点「结束行程」后，选一个类型（通勤 / 健身 / 自驾 / 其他），本次行程才会保存到历史。其中「健身」对应步行、骑行，不估算油耗。')
             this.manualSection('④ 里程统计', '统计页汇总总里程、总次数、平均每次里程，并按今日、本周、本月、本年和各分类分别累计。')
             this.manualSection('⑤ 历史管理', '历史页可查看每条行程详情、重命名、修改分类或删除；顶部标签可按类型筛选。')
             this.manualSection('⑥ 备份与迁移', '导出会生成 CSV 表格（方便电脑查看）和 JSON 备份文件；换机或重装时，导入 JSON 即可恢复，重复记录自动跳过。CSV 仅用于查看，不能用来导入。')
@@ -1035,18 +1081,32 @@ struct Index {
         .width('100%')
         .scrollBar(BarState.Off)
 
-        Button('重新查看新手教程')
-          .width('90%')
-          .height(44)
-          .fontSize(15)
-          .fontColor('#007DFF')
-          .backgroundColor('#E8F1FF')
-          .borderRadius(22)
-          .margin({ bottom: 20 })
-          .onClick(() => {
-            this.closeManual();
-            this.startOnboarding();
-          })
+        Column({ space: 12 }) {
+          Button('油耗设置')
+            .width('90%')
+            .height(44)
+            .fontSize(15)
+            .fontColor('#007DFF')
+            .backgroundColor('#E8F1FF')
+            .borderRadius(22)
+            .onClick(() => {
+              this.openSettings();
+            })
+          Button('重新查看新手教程')
+            .width('90%')
+            .height(44)
+            .fontSize(15)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#007DFF')
+            .borderRadius(22)
+            .onClick(() => {
+              this.closeManual();
+              this.startOnboarding();
+            })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .margin({ bottom: 20 })
       }
       .width('100%')
       .height('100%')
@@ -1117,6 +1177,71 @@ struct Index {
   }
 
   @Builder
+  settingsOverlay() {
+    Stack() {
+      Column() {
+        Text('油耗设置')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#1A1A1A')
+          .margin({ bottom: 12 })
+        Text('每百公里耗油量（升），用于估算通勤、自驾等行程的油耗；健身（步行/骑行）不估算油耗。')
+          .fontSize(13)
+          .fontColor('#666666')
+          .lineHeight(20)
+          .margin({ bottom: 16 })
+        Row({ space: 8 }) {
+          TextInput({ text: this.fuelInput })
+            .type(InputType.Number)
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .borderRadius(10)
+            .backgroundColor('#F5F7FA')
+            .onChange((v: string) => {
+              this.fuelInput = v;
+            })
+          Text('L/100km')
+            .fontSize(14)
+            .fontColor('#666666')
+        }
+        .width('100%')
+        Row({ space: 12 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .fontColor('#666666')
+            .backgroundColor('#F5F7FA')
+            .borderRadius(22)
+            .onClick(() => {
+              this.showSettings = false;
+            })
+          Button('保存')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#007DFF')
+            .borderRadius(22)
+            .onClick(() => {
+              this.saveSettings();
+            })
+        }
+        .width('100%')
+        .margin({ top: 20 })
+      }
+      .width('86%')
+      .padding(24)
+      .backgroundColor('#FFFFFF')
+      .borderRadius(16)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('rgba(0,0,0,0.45)')
+  }
+
+  @Builder
   tabItem(title: string, index: number) {
     Column() {
       Text(title)
@@ -1143,11 +1268,14 @@ struct Index {
   homePage() {
     Column() {
       Row() {
+        Row()
+          .width(30)
         Text('姜小白里程计')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
           .fontSize(28)
           .fontWeight(FontWeight.Bold)
           .fontColor('#007DFF')
-        Blank()
         Text('?')
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
@@ -1449,6 +1577,7 @@ struct Index {
         }
       }
       .width('100%')
+      .padding({ left: 20, right: 20 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       .margin({ top: 60, bottom: 20 })
