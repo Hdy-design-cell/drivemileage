@@ -544,8 +544,30 @@ struct Index {
     this.getUIContext().getPromptAction().showToast({ message: '已更新类型' });
   }
 
+  private getLabelTarget(): DriveRecord | undefined {
+    return this.recordList.find((r: DriveRecord) => r.id === this.editingLabelId);
+  }
+
+  private labelTargetName(): string {
+    const t: DriveRecord | undefined = this.getLabelTarget();
+    return t ? (t.name || t.date) : '';
+  }
+
+  private labelTargetLabel(): string {
+    const t: DriveRecord | undefined = this.getLabelTarget();
+    return t ? (t.label || '其他') : '其他';
+  }
+
+  private labelTargetMeta(): string {
+    const t: DriveRecord | undefined = this.getLabelTarget();
+    if (!t) {
+      return '';
+    }
+    return `${t.distance.toFixed(2)} km · ${this.formatDuration(t)} · ${this.formatTime(t.startTime)} - ${this.formatTime(t.endTime)}`;
+  }
+
   private isLabelActive(label: string): boolean {
-    const target: DriveRecord | undefined = this.recordList.find((r: DriveRecord) => r.id === this.editingLabelId);
+    const target: DriveRecord | undefined = this.getLabelTarget();
     const current: string = target ? (target.label || '其他') : '其他';
     return current === label;
   }
@@ -1259,6 +1281,39 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#1A1A1A')
           .margin({ bottom: 16 })
+        if (this.getLabelTarget()) {
+          Column() {
+            Row() {
+              Text(this.labelTargetName())
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#333333')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.labelTargetLabel())
+                .fontSize(10)
+                .fontColor('#007DFF')
+                .backgroundColor('#E8F1FF')
+                .borderRadius(8)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .margin({ left: 8 })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            Text(this.labelTargetMeta())
+              .fontSize(12)
+              .fontColor('#999999')
+              .margin({ top: 6 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor('#F5F7FA')
+          .borderRadius(10)
+          .alignItems(HorizontalAlign.Start)
+          .margin({ bottom: 16 })
+        }
         Row({ space: 10 }) {
           ForEach(this.labelList, (label: string) => {
             Text(label)
