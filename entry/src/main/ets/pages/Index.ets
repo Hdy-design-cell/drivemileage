@@ -20,6 +20,10 @@ interface ExportRecord {
   segments: string;
   segDistances: string;
   label: string;
+  distanceOriginal: number;
+  manualDistance: boolean;
+  fuelActual: number;
+  fuelPer100Override: number;
 }
 
 interface ExportPayload {
@@ -33,6 +37,7 @@ interface ExportPayload {
 interface ValidSegment {
   seg: number[];
   dist: number;
+  noDist: boolean; // 该段无位移（停车/弱信号），里程为 0
 }
 
 interface OnboardingStep {
@@ -67,6 +72,15 @@ struct Index {
   @State editName: string = '';
   // 详情卡片内的改名编辑态（独立于列表内联编辑，避免双份渲染）
   @State detailEditing: boolean = false;
+  // 详情里程修正编辑态
+  @State editDistance: string = '';
+  @State detailDistanceEditing: boolean = false;
+  // 详情单条油耗编辑态
+  @State editFuelActual: string = '';
+  @State editOverride: string = '';
+  @State detailFuelEditing: boolean = false;
+  // 油耗批量套用：勾选记录 id 列表
+  @State selectedFuelIds: number[] = [];
   // 历史页筛选标签
   @State filterLabel: string = '全部';
   // 结束行程后待分类的临时记录，选完标签再落库
@@ -699,15 +713,15 @@ struct Index {
     }
   }
 
-  // 过滤空段：时长为 0 或里程为 0 的挂空噪音段都不展示，同步对应里程
+  // 取有时长的分段：0 里程段保留并标注为无位移（停车/弱信号），只滤掉时长为 0 的空壳
   private validSegments(item: DriveRecord): ValidSegment[] {
     const segs: number[][] = this.parseSegments(item);
     const dists: number[] = this.parseSegDistances(item);
     const out: ValidSegment[] = [];
     segs.forEach((seg: number[], i: number) => {
       const dist: number = dists[i] ?? 0;
-      if (seg[1] - seg[0] > 0 && dist > 0) {
-        out.push({ seg: seg, dist: dist });
+      if (seg[1] - seg[0] > 0) {
+        out.push({ seg: seg, dist: dist, noDist: dist <= 0 });
       }
     });
     return out;
@@ -726,6 +740,101 @@ struct Index {
     this.recordList = await DbHelper.getAllRecords();
     this.syncDetailRecord(id);
     this.getUIContext().getPromptAction().showToast({ message: '已重命名' });
+  }
+
+  // 保存手动修正后的里程
+  private async confirmDistance(id: number) {
+    const next: number = Number(this.editDistance);
+    if (isNaN(next) || next <= 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '请输入大于 0 的里程' });
+      return;
+    }
+    const cur: DriveRecord | undefined = this.recordList.find((r: DriveRecord) => r.id === id);
+    const original: number = (cur && cur.manualDistance) ? (cur.distanceOriginal ?? cur.distance) : (cur?.distance ?? next);
+    await DbHelper.updateRecordDistance(id, Math.round(next * 1000) / 1000, original, true);
+    this.detailDistanceEditing = false;
+    this.recordList = [];
+    this.recordList = await DbHelper.getAllRecords();
+    this.syncDetailRecord(id);
+    this.getUIContext().getPromptAction().showToast({ message: '里程已修正' });
+  }
+
+  // 恢复原始定位里程
+  private async restoreDistance(id: number) {
+    const cur: DriveRecord | undefined = this.recordList.find((r: DriveRecord) => r.id === id);
+    const original: number = (cur?.distanceOriginal ?? 0) > 0 ? (cur?.distanceOriginal ?? 0) : (cur?.distance ?? 0);
+    await DbHelper.updateRecordDistance(id, original, original, false);
+    this.detailDistanceEditing = false;
+    this.recordList = [];
+    this.recordList = await DbHelper.getAllRecords();
+    this.syncDetailRecord(id);
+    this.getUIContext().getPromptAction().showToast({ message: '已恢复原始里程' });
+  }
+
+  // 保存单条油耗：实际油量升数 与 本条系数（0 跟随全局）
+  private async confirmFuel(id: number) {
+    const actual: number = Number(this.editFuelActual);
+    const override: number = Number(this.editOverride);
+    const fuelActual: number = (!isNaN(actual) && actual > 0) ? Math.round(actual * 100) / 100 : 0;
+    const ov: number = (!isNaN(override) && override > 0) ? Math.round(override * 10) / 10 : 0;
+    await DbHelper.updateRecordFuel(id, fuelActual, ov);
+    this.detailFuelEditing = false;
+    this.recordList = [];
+    this.recordList = await DbHelper.getAllRecords();
+    this.syncDetailRecord(id);
+    this.getUIContext().getPromptAction().showToast({ message: '油耗已保存' });
+  }
+
+  // 可套用油耗系数的记录（健身不计）
+  private eligibleFuelRecords(): DriveRecord[] {
+    return this.recordList.filter((r: DriveRecord) => (r.label || '其他') !== '健身');
+  }
+
+  private isFuelSelected(id: number): boolean {
+    return this.selectedFuelIds.indexOf(id) >= 0;
+  }
+
+  private toggleFuel(id: number) {
+    const idx: number = this.selectedFuelIds.indexOf(id);
+    if (idx >= 0) {
+      this.selectedFuelIds.splice(idx, 1);
+    } else {
+      this.selectedFuelIds.push(id);
+    }
+  }
+
+  private toggleFuelAll() {
+    const eligible: DriveRecord[] = this.eligibleFuelRecords();
+    if (this.selectedFuelIds.length >= eligible.length && eligible.length > 0) {
+      this.selectedFuelIds = [];
+    } else {
+      this.selectedFuelIds = eligible.map((r: DriveRecord) => r.id!);
+    }
+  }
+
+  // 批量把弹窗内填写的系数套用到选中记录
+  private async saveFuelBatch() {
+    const ov: number = Number(this.fuelInput);
+    if (isNaN(ov) || ov <= 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '请输入大于 0 的百公里系数' });
+      return;
+    }
+    if (this.selectedFuelIds.length === 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '请先勾选要套用的行程' });
+      return;
+    }
+    const n: number = this.selectedFuelIds.length;
+    try {
+      await DbHelper.updateRecordsCoefficient(this.selectedFuelIds, Math.round(ov * 10) / 10);
+    } catch (e) {
+      this.getUIContext().getPromptAction().showToast({ message: '保存失败，请重试' });
+      return;
+    }
+    this.selectedFuelIds = [];
+    this.recordList = [];
+    this.recordList = await DbHelper.getAllRecords();
+    this.showSettings = false;
+    this.getUIContext().getPromptAction().showToast({ message: `已套用到 ${n} 条` });
   }
 
   private confirmDelete(id: number) {
@@ -770,6 +879,31 @@ struct Index {
     }
     const paused: number = (item.endTime - item.startTime) - item.drivingDuration;
     return paused >= 1000 ? paused : 0;
+  }
+
+  // 本条百公里系数：有单条覆盖用覆盖值，否则跟随全局
+  private detailCoefficient(item: DriveRecord): number {
+    const ov: number = item.fuelPer100Override ?? 0;
+    return ov > 0 ? ov : this.fuelPer100;
+  }
+
+  // 按系数估算的油耗（升）
+  private estimateFuel(item: DriveRecord): number {
+    return Math.round(item.distance * this.detailCoefficient(item) / 100 * 100) / 100;
+  }
+
+  // 实际油耗（升），>0 表示已填
+  private actualFuel(item: DriveRecord): number {
+    return item.fuelActual ?? 0;
+  }
+
+  // 展示油耗：优先实际填录，否则估算
+  private displayFuel(item: DriveRecord): number {
+    return this.actualFuel(item) > 0 ? this.actualFuel(item) : this.estimateFuel(item);
+  }
+
+  private fuelIsActual(item: DriveRecord): boolean {
+    return this.actualFuel(item) > 0;
   }
 
   // CSV 字段转义：含逗号、引号、换行时用双引号包裹并转义内部引号
@@ -843,7 +977,11 @@ struct Index {
         drivingDuration: item.drivingDuration ?? 0,
         segments: item.segments ?? '',
         segDistances: item.segDistances ?? '',
-        label: item.label ?? '其他'
+        label: item.label ?? '其他',
+        distanceOriginal: item.distanceOriginal ?? 0,
+        manualDistance: item.manualDistance ?? false,
+        fuelActual: item.fuelActual ?? 0,
+        fuelPer100Override: item.fuelPer100Override ?? 0
       };
     });
     const jsonPayload: ExportPayload = {
@@ -949,7 +1087,11 @@ struct Index {
           drivingDuration: rec.drivingDuration || 0,
           segments: rec.segments || '',
           segDistances: rec.segDistances || '',
-          label: rec.label || '其他'
+          label: rec.label || '其他',
+          distanceOriginal: rec.distanceOriginal ?? 0,
+          manualDistance: rec.manualDistance ?? false,
+          fuelActual: rec.fuelActual ?? 0,
+          fuelPer100Override: rec.fuelPer100Override ?? 0
         };
         await DbHelper.addRecord(record);
         existKeys.add(key);
@@ -1261,51 +1403,109 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#1A1A1A')
           .margin({ bottom: 12 })
-        Text('每百公里耗油量（升），用于估算通勤、自驾等行程的油耗；健身（步行/骑行）不估算油耗。')
+        Text('全局百公里系数用于估算未单独设置的行程；勾选记录后可把同一系数套用到这些行程。健身（步行/骑行）不计油耗。')
           .fontSize(13)
           .fontColor('#666666')
           .lineHeight(20)
           .margin({ bottom: 16 })
+
+        // 全局系数输入
         Row({ space: 8 }) {
           TextInput({ text: this.fuelInput })
-            .type(InputType.Number)
+            .type(InputType.NUMBER_DECIMAL)
             .layoutWeight(1)
             .height(44)
             .fontSize(15)
             .borderRadius(10)
             .backgroundColor('#F5F7FA')
-            .onChange((v: string) => {
-              this.fuelInput = v;
-            })
+            .onChange((v: string) => { this.fuelInput = v; })
           Text('L/100km')
             .fontSize(14)
             .fontColor('#666666')
         }
         .width('100%')
+
         Row({ space: 12 }) {
-          Button('取消')
+          Button('保存全局')
             .layoutWeight(1)
-            .height(44)
-            .fontSize(15)
+            .height(40)
+            .fontSize(14)
             .fontColor('#666666')
             .backgroundColor('#F5F7FA')
-            .borderRadius(22)
-            .onClick(() => {
-              this.showSettings = false;
-            })
-          Button('保存')
+            .borderRadius(20)
+            .onClick(() => { this.saveSettings(); })
+          Button('批量套用')
             .layoutWeight(1)
-            .height(44)
-            .fontSize(15)
+            .height(40)
+            .fontSize(14)
             .fontColor('#FFFFFF')
             .backgroundColor('#007DFF')
-            .borderRadius(22)
-            .onClick(() => {
-              this.saveSettings();
-            })
+            .borderRadius(20)
+            .onClick(() => { this.saveFuelBatch(); })
         }
         .width('100%')
-        .margin({ top: 20 })
+        .margin({ top: 12 })
+
+        // 按记录多选
+        Row() {
+          Text('按记录套用')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#333333')
+            .layoutWeight(1)
+          Button(this.selectedFuelIds.length >= this.eligibleFuelRecords().length && this.eligibleFuelRecords().length > 0 ? '取消全选' : '全选')
+            .height(28)
+            .fontSize(12)
+            .fontColor('#007DFF')
+            .backgroundColor('#E8F1FF')
+            .borderRadius(14)
+            .onClick(() => { this.toggleFuelAll(); })
+        }
+        .width('100%')
+        .margin({ top: 16, bottom: 8 })
+
+        List({ space: 8 }) {
+          ForEach(this.eligibleFuelRecords(), (r: DriveRecord) => {
+            ListItem() {
+              Row() {
+                Text(this.isFuelSelected(r.id!) ? '●' : '○')
+                  .fontSize(18)
+                  .fontColor(this.isFuelSelected(r.id!) ? '#007DFF' : '#CCCCCC')
+                  .margin({ right: 10 })
+                Column() {
+                  Text(r.name || r.date)
+                    .fontSize(13)
+                    .fontColor('#333333')
+                  Text(`${r.distance.toFixed(2)} km · ${(r.fuelPer100Override ?? 0) > 0 ? `${r.fuelPer100Override} L/100km` : '跟随全局'}`)
+                    .fontSize(11)
+                    .fontColor('#999999')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .padding(10)
+              .backgroundColor('#F5F7FA')
+              .borderRadius(10)
+              .onClick(() => { this.toggleFuel(r.id!); })
+            }
+          }, (r: DriveRecord) => `${r.id}`)
+        }
+        .constraintSize({ maxHeight: 240 })
+        .width('100%')
+
+        Button('取消')
+          .width('100%')
+          .height(44)
+          .fontSize(15)
+          .fontColor('#666666')
+          .backgroundColor('#F5F7FA')
+          .borderRadius(22)
+          .margin({ top: 16 })
+          .onClick(() => {
+            this.selectedFuelIds = [];
+            this.showSettings = false;
+          })
       }
       .width('86%')
       .padding(24)
@@ -1315,10 +1515,6 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor('rgba(0,0,0,0.45)')
-  }
-
-  private detailFuel(item: DriveRecord): number {
-    return Math.round(item.distance * this.fuelPer100 / 100 * 100) / 100;
   }
 
   @Builder
@@ -1375,6 +1571,12 @@ struct Index {
                 .fontColor('#999999')
                 .margin({ left: 6 })
             }
+            if (this.detailRecord.manualDistance) {
+              Text(`原值 ${(this.detailRecord.distanceOriginal ?? 0).toFixed(2)} km · 已手动修正`)
+                .fontSize(11)
+                .fontColor('#BBBBBB')
+                .margin({ top: 4 })
+            }
             Text(`${this.detailRecord.date} · ${this.formatMs(this.detailDurationMs(this.detailRecord))} · 均速 ${this.detailAvgSpeed(this.detailRecord).toFixed(1)} km/h`)
               .fontSize(12)
               .fontColor('#999999')
@@ -1388,8 +1590,42 @@ struct Index {
           .borderRadius(12)
           .alignItems(HorizontalAlign.Center)
 
-          // 分段明细（过滤空段后多于一段才显示）
-          if (this.validSegments(this.detailRecord).length > 1) {
+          // 里程修正编辑态
+          if (this.detailDistanceEditing) {
+            Row({ space: 8 }) {
+              TextInput({ text: this.editDistance, placeholder: '修正里程（公里）' })
+                .type(InputType.NUMBER_DECIMAL)
+                .layoutWeight(1)
+                .height(40)
+                .backgroundColor('#F5F7FA')
+                .borderRadius(8)
+                .onChange((v: string) => { this.editDistance = v; })
+              Button('保存')
+                .height(40)
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#007DFF')
+                .onClick(() => { this.confirmDistance(this.detailRecord!.id!); })
+              Button('取消')
+                .height(40)
+                .fontSize(13)
+                .fontColor('#999999')
+                .backgroundColor('#F0F0F0')
+                .onClick(() => { this.detailDistanceEditing = false; })
+            }
+            .width('100%')
+            .margin({ top: 10 })
+            if (this.detailRecord.manualDistance) {
+              Text('恢复原始定位里程')
+                .fontSize(12)
+                .fontColor('#007DFF')
+                .margin({ top: 6 })
+                .onClick(() => { this.restoreDistance(this.detailRecord!.id!); })
+            }
+          }
+
+          // 分段明细（含无位移段；单段也列出起止）
+          if (this.validSegments(this.detailRecord).length > 0) {
             Text('分段明细')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
@@ -1403,10 +1639,17 @@ struct Index {
                   .layoutWeight(1)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(`${this.formatMs(s.seg[1] - s.seg[0])} · ${s.dist.toFixed(2)} km`)
-                  .fontSize(12)
-                  .fontColor('#999999')
-                  .margin({ left: 8 })
+                if (s.noDist) {
+                  Text('停车/无位移')
+                    .fontSize(12)
+                    .fontColor('#BBBBBB')
+                    .margin({ left: 8 })
+                } else {
+                  Text(`${this.formatMs(s.seg[1] - s.seg[0])} · ${s.dist.toFixed(2)} km`)
+                    .fontSize(12)
+                    .fontColor('#999999')
+                    .margin({ left: 8 })
+                }
               }
               .width('100%')
               .padding({ top: 6, bottom: 6 })
@@ -1422,15 +1665,73 @@ struct Index {
               .margin({ top: 10 })
           }
 
-          // 估算油耗（健身不计）
+          // 油耗（健身不计）：实际填录优先，否则按系数估算；可在本条修改
           if ((this.detailRecord.label || '其他') !== '健身') {
-            Text(`估算油耗：约 ${this.detailFuel(this.detailRecord).toFixed(2)} 升（按 ${this.fuelPer100} L/100km）`)
-              .fontSize(13)
-              .fontColor('#333333')
+            if (!this.detailFuelEditing) {
+              Row() {
+                Text(`油耗：约 ${this.displayFuel(this.detailRecord).toFixed(2)} 升`)
+                  .fontSize(13)
+                  .fontColor('#333333')
+                Text(this.fuelIsActual(this.detailRecord) ? '实际' : `估算 · 按 ${this.detailCoefficient(this.detailRecord)} L/100km`)
+                  .fontSize(11)
+                  .fontColor('#999999')
+                  .margin({ left: 8 })
+              }
+              .width('100%')
               .margin({ top: 10 })
+              Text('修改油耗')
+                .fontSize(13)
+                .fontColor('#007DFF')
+                .margin({ top: 4 })
+                .onClick(() => {
+                  this.detailFuelEditing = true;
+                  this.editFuelActual = this.actualFuel(this.detailRecord!) > 0 ? String(this.actualFuel(this.detailRecord!)) : '';
+                  this.editOverride = (this.detailRecord!.fuelPer100Override ?? 0) > 0 ? String(this.detailRecord!.fuelPer100Override) : '';
+                })
+            } else {
+              Column() {
+                Row({ space: 8 }) {
+                  TextInput({ text: this.editFuelActual, placeholder: '实际油量（升）' })
+                    .type(InputType.NUMBER_DECIMAL)
+                    .layoutWeight(1)
+                    .height(40)
+                    .backgroundColor('#F5F7FA')
+                    .borderRadius(8)
+                    .onChange((v: string) => { this.editFuelActual = v; })
+                  TextInput({ text: this.editOverride, placeholder: '本条系数' })
+                    .type(InputType.NUMBER_DECIMAL)
+                    .layoutWeight(1)
+                    .height(40)
+                    .backgroundColor('#F5F7FA')
+                    .borderRadius(8)
+                    .onChange((v: string) => { this.editOverride = v; })
+                }
+                Row({ space: 8 }) {
+                  Button('保存')
+                    .height(40)
+                    .fontSize(13)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor('#007DFF')
+                    .onClick(() => { this.confirmFuel(this.detailRecord!.id!); })
+                  Button('取消')
+                    .height(40)
+                    .fontSize(13)
+                    .fontColor('#999999')
+                    .backgroundColor('#F0F0F0')
+                    .onClick(() => { this.detailFuelEditing = false; })
+                }
+                .margin({ top: 8 })
+              }
+              .width('100%')
+              .margin({ top: 10 })
+              Text('系数留空则跟随全局；0 表示跟随全局')
+                .fontSize(11)
+                .fontColor('#BBBBBB')
+                .margin({ top: 4 })
+            }
           }
 
-          // 操作入口：改名、分类、油耗设置
+          // 操作入口：改名、分类、修正里程
           Row({ space: 18 }) {
             Text('改名')
               .fontSize(13)
@@ -1445,12 +1746,12 @@ struct Index {
               .onClick(() => {
                 this.editingLabelId = this.detailRecord!.id!;
               })
-            Text('油耗设置')
+            Text('修正里程')
               .fontSize(13)
               .fontColor('#007DFF')
               .onClick(() => {
-                this.fuelInput = String(this.fuelPer100);
-                this.showSettings = true;
+                this.detailDistanceEditing = true;
+                this.editDistance = String(this.detailRecord!.distance);
               })
           }
           .width('100%')
@@ -1469,6 +1770,8 @@ struct Index {
           .onClick(() => {
             this.detailRecord = null;
             this.detailEditing = false;
+            this.detailDistanceEditing = false;
+            this.detailFuelEditing = false;
           })
       }
       .width('86%')
@@ -1976,9 +2279,8 @@ struct Index {
                         .margin({ left: 8 })
                     }
 
-                    // 分段时间显示：过滤空段后多于一段则逐行，否则单行
-                    if (this.validSegments(item).length > 1) {
-                      // 有多段：逐行显示每一段
+                    // 分段时间显示：有分段则逐行（含无位移段），否则单行跨度
+                    if (this.validSegments(item).length > 0) {
                       ForEach(this.validSegments(item), (s: ValidSegment, idx: number) => {
                         Row() {
                           Text(`${this.formatTime(s.seg[0])} - ${this.formatTime(s.seg[1])}`)
@@ -1987,11 +2289,17 @@ struct Index {
                             .layoutWeight(1)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          // 每段里程
-                          Text(`${s.dist.toFixed(2)} km`)
-                            .fontSize(12)
-                            .fontColor('#999999')
-                            .margin({ left: 8 })
+                          if (s.noDist) {
+                            Text('停车/无位移')
+                              .fontSize(12)
+                              .fontColor('#BBBBBB')
+                              .margin({ left: 8 })
+                          } else {
+                            Text(`${s.dist.toFixed(2)} km`)
+                              .fontSize(12)
+                              .fontColor('#999999')
+                              .margin({ left: 8 })
+                          }
                         }
                         .margin({ top: 2 })
                       }, (s: ValidSegment, idx: number) => `${s.seg[0]}-${s.seg[1]}`)
@@ -2001,7 +2309,7 @@ struct Index {
                         .fontWeight(FontWeight.Medium)
                         .margin({ top: 4 })
                     } else {
-                      // 单段或旧记录：显示一行
+                      // 旧记录无分段：显示一行跨度
                       Text(`${this.formatTime(item.startTime)} - ${this.formatTime(item.endTime)}`)
                         .fontSize(12)
                         .fontColor('#BBBBBB')
