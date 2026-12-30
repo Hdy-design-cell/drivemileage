@@ -1050,16 +1050,16 @@ struct Index {
       if (uris.length === 0) {
         return;
       }
-      const fdFile = fileIo.openSync(uris[0], fileIo.OpenMode.READ_ONLY);
+      const fdFile: fileIo.File = await fileIo.open(uris[0], fileIo.OpenMode.READ_ONLY);
       let content: string = '';
       try {
-        const stat = fileIo.statSync(uris[0]);
-        const buf = new ArrayBuffer(stat.size);
-        const readLen = fileIo.readSync(fdFile.fd, buf);
-        const view = new Uint8Array(buf, 0, readLen);
+        const stat: fileIo.Stat = await fileIo.stat(uris[0]);
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+        const readLen: number = await fileIo.read(fdFile.fd, buf);
+        const view: Uint8Array = new Uint8Array(buf, 0, readLen);
         content = util.TextDecoder.create('utf-8').decodeToString(view);
       } finally {
-        fileIo.closeSync(fdFile);
+        await fileIo.close(fdFile);
       }
       const payload: ExportPayload = JSON.parse(content) as ExportPayload;
       if (!payload || !Array.isArray(payload.records)) {
